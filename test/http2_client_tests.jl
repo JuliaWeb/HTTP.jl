@@ -3201,6 +3201,7 @@ function _build_bare_h2_connection()
         0,
         0,
         Int64(0),
+        Int64(0),
         UInt32(0),
         false,
         UInt8[],
@@ -3506,6 +3507,49 @@ end
             sum(length(v) for v in values(client.h2_conns); init = 0)
         end
         @test n == 1
+        _wait_task_h2!(server_task)
+    finally
+        close(client)
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
+@testset "HTTP/2 pool counts time suspended as idle time" begin
+    # A suspended machine's monotonic clock stops while its wall clock keeps
+    # counting; over one Fly.io suspend they advanced 25 s and 551 s. A pooled
+    # connection idle that long is past the default 90 s limit.
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    address = ND.join_host_port("127.0.0.1", Int((NC.addr(listener)::NC.SocketAddrV4).port))
+    accepts = Threads.Atomic{Int}(0)
+    server_task = errormonitor(Threads.@spawn begin
+        conns = NC.Conn[]
+        for _ in 1:2
+            c = NC.accept(listener)
+            push!(conns, c)
+            Threads.atomic_add!(accepts, 1)
+            reader = _h2_handshake_server!(c)
+            _h2_serve_one_get!(c, reader, HT.Encoder(), HT.Decoder())
+        end
+        foreach(c -> HTTP.@try_ignore(NC.close(c)), conns)
+        return nothing
+    end)
+    client = HT.Client(transport = HT.Transport())
+    try
+        r1 = HT.get("http://$(address)/one"; client = client, protocol = :h2)
+        @test r1.status == 200
+        pooled = lock(client.h2_lock) do
+            only(only(values(client.h2_conns)))
+        end
+        lock(pooled.state_lock) do
+            pooled.idle_since_ns -= 25_000_000_000
+            pooled.idle_since_wall_ns -= 551_000_000_000
+        end
+        # Sent on the old connection, the request would wait for an answer
+        # that never comes.
+        r2 = HT.get("http://$(address)/two"; client = client, protocol = :h2, retry = false, read_idle_timeout = 10)
+        @test r2.status == 200
+        @test accepts[] == 2
+        @test @atomic :acquire pooled.closed
         _wait_task_h2!(server_task)
     finally
         close(client)
