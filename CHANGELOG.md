@@ -1902,4 +1902,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1576]: https://github.com/JuliaWeb/HTTP.jl/issues/1576
 [#1577]: https://github.com/JuliaWeb/HTTP.jl/issues/1577
 [#1578]: https://github.com/JuliaWeb/HTTP.jl/issues/1578
-[#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1581
+[#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
