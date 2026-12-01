@@ -1332,6 +1332,7 @@ end
         HT._put_idle_conn!(transport, fresh_conn::HT.Conn)
         (stale_conn::HT.Conn).last_used_ns = 0
         (fresh_conn::HT.Conn).last_used_ns = typemax(Int64)
+        (fresh_conn::HT.Conn).last_used_wall_ns = typemax(Int64)
 
         acquired_conn = HT._acquire_conn!(transport, plan, address, false, nothing)
         @test acquired_conn === fresh_conn
@@ -1357,6 +1358,44 @@ end
         end
         HTTP.@try_ignore NC.close(listener)
         HTTP.@try_ignore wait(server_task)
+    end
+end
+
+@testset "HTTP client transport counts time suspended as idle time" begin
+    # While a machine is suspended (a Fly.io Machine, a sleeping laptop), its
+    # monotonic clock stops and its wall clock keeps counting. Over one Fly.io
+    # suspend they advanced 25 s and 551 s. A connection idle that long is past
+    # the default 90 s limit and must not be reused: the peer or a NAT has
+    # dropped it without a FIN or RST, so the socket still looks open.
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    address = ND.join_host_port("127.0.0.1", Int((NC.addr(listener)::NC.SocketAddrV4).port))
+    accepted = Channel{NC.Conn}(1)
+    server_task = Threads.@spawn put!(accepted, NC.accept(listener))
+    transport = HT.Transport()
+    plan = HT._proxy_plan(transport.proxy, false, address)
+    suspended_conn = nothing
+    acquired_conn = nothing
+    server_conn = nothing
+    try
+        suspended_conn = HT._acquire_conn!(transport, plan, address, false, nothing)
+        server_conn = take!(accepted)
+        _wait_task!(server_task)
+        HT._put_idle_conn!(transport, suspended_conn::HT.Conn)
+        (suspended_conn::HT.Conn).last_used_ns -= 25_000_000_000
+        (suspended_conn::HT.Conn).last_used_wall_ns -= 551_000_000_000
+
+        # A new connection completes in the listener's backlog without an accept.
+        acquired_conn = HT._acquire_conn!(transport, plan, address, false, nothing)
+        @test acquired_conn !== suspended_conn
+        @test HT._conn_closed(suspended_conn::HT.Conn)
+        @test (@atomic transport.idle_total) == 0
+    finally
+        acquired_conn === nothing || HT._close_owned_conn!(transport, acquired_conn::HT.Conn)
+        suspended_conn === nothing || suspended_conn === acquired_conn ||
+            HT._close_owned_conn!(transport, suspended_conn::HT.Conn)
+        close(transport)
+        server_conn === nothing || HTTP.@try_ignore NC.close(server_conn::NC.Conn)
+        HTTP.@try_ignore NC.close(listener)
     end
 end
 
@@ -1942,6 +1981,7 @@ end
         (stale_conn::HT.Conn).last_used_ns = 0
         (fresh_conn::HT.Conn).keepalive_timeout_ns = 1
         (fresh_conn::HT.Conn).last_used_ns = typemax(Int64)
+        (fresh_conn::HT.Conn).last_used_wall_ns = typemax(Int64)
 
         acquired_conn = HT._acquire_conn!(transport, plan, address, false, nothing)
         @test acquired_conn === fresh_conn

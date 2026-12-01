@@ -198,14 +198,16 @@ mutable struct H2Connection
     # `_h2_conn_available` so a second caller doesn't decide a peer-capped
     # connection is reusable while the first caller is still in flight.
     pending_stream_count::Int
-    # `time_ns()` at the moment the connection last became fully idle (no
-    # registered streams and no pending reservations); stamped at creation and
-    # on each transition into that state. Guarded by `state_lock`. The pool
-    # uses it to evict connections idle past the transport's `idle_timeout_ns`:
+    # `time_ns()` and `_wall_time_ns()` at the moment the connection last became
+    # fully idle (no registered streams and no pending reservations); stamped at
+    # creation and on each transition into that state. Guarded by `state_lock`.
+    # The pool uses them, through `_idle_age_ns`, to evict connections idle past
+    # the transport's `idle_timeout_ns`:
     # NATs and load balancers silently drop idle flows, and a request written
     # onto such a connection stalls until the kernel's retransmission limit
     # (~15 min on Linux) because no RST/FIN ever arrives (#1331).
     idle_since_ns::Int64
+    idle_since_wall_ns::Int64
     # Every stream below this id was followed by a frame from the peer. A
     # request abandoned at or above it saw no sign the connection is alive.
     # Guarded by `state_lock`.
@@ -628,12 +630,13 @@ end
 @inline function _h2_stamp_idle_locked!(conn::H2Connection)
     if isempty(conn.streams) && conn.pending_stream_count <= 0
         conn.idle_since_ns = Int64(time_ns())
+        conn.idle_since_wall_ns = _wall_time_ns()
     end
     return nothing
 end
 
 """
-    _h2_conn_idle_expired(conn, idle_timeout_ns, now_ns) -> Bool
+    _h2_conn_idle_expired(conn, idle_timeout_ns, now_ns, now_wall_ns) -> Bool
 
 `true` when `conn` has no registered streams or pending reservations and has
 been idle longer than `idle_timeout_ns` (`0` disables the check). Pooled HTTP/2
@@ -642,13 +645,13 @@ timeouts are commonly a few minutes) must not be handed out again: the peer is
 gone but no RST/FIN ever arrives, so the next request stalls until the kernel
 retransmission limit (#1331).
 """
-function _h2_conn_idle_expired(conn::H2Connection, idle_timeout_ns::Int64, now_ns::Int64)::Bool
+function _h2_conn_idle_expired(conn::H2Connection, idle_timeout_ns::Int64, now_ns::Int64, now_wall_ns::Int64)::Bool
     idle_timeout_ns > 0 || return false
     lock(conn.state_lock)
     try
         isempty(conn.streams) || return false
         conn.pending_stream_count > 0 && return false
-        return (now_ns - conn.idle_since_ns) > idle_timeout_ns
+        return _idle_age_ns(conn.idle_since_ns, conn.idle_since_wall_ns, now_ns, now_wall_ns) > idle_timeout_ns
     finally
         unlock(conn.state_lock)
     end
@@ -1551,6 +1554,7 @@ function _connect_h2_from_tcp!(
             0,
             0,
             Int64(time_ns()),
+            _wall_time_ns(),
             UInt32(0),
             false,
             UInt8[],
