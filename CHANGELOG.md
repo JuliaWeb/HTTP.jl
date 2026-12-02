@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v2.17.1] - 2026-12-01
+
+### Fixed
+- The warning for a proxy environment variable that does not parse passes the
+  parse error as `exception` instead of printing it into the message, so a
+  `--trim=safe` program that compiles log records in passes the verifier.
+  Loggers show the error as before. ([#1580])
+
 ## [v2.17.0] - 2026-12-01
 
 ### Added
@@ -1506,7 +1514,8 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
   `HTTP.request` and friends ([#619]).
 
 
-[Unreleased]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.17.0...HEAD
+[Unreleased]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.17.1...HEAD
+[v2.17.1]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.17.0...v2.17.1
 [v2.17.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.16.0...v2.17.0
 [v2.16.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.15.3...v2.16.0
 [v2.15.3]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.15.2...v2.15.3
@@ -1905,4 +1914,5 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1576]: https://github.com/JuliaWeb/HTTP.jl/issues/1576
 [#1577]: https://github.com/JuliaWeb/HTTP.jl/issues/1577
 [#1578]: https://github.com/JuliaWeb/HTTP.jl/issues/1578
+[#1580]: https://github.com/JuliaWeb/HTTP.jl/issues/1580
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
