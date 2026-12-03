@@ -125,15 +125,20 @@ end
     @test_throws ArgumentError HT.Transport(max_conns_per_host = -1)
 end
 
-@testset "HTTP request head wait propagates a failed writer without progress" begin
-    state = HT._RequestWriteState(false)
-    writer = Task(() -> error("writer failed before publishing progress"))
-    schedule(writer)
-    @test_throws TaskFailedException HT._wait_request_head!(state, writer, Int64(0))
-    @test !HT._request_write_head_written(state)
-    @test !HT._request_write_done(state)
-    @test istaskfailed(writer)
-    @test_throws TaskFailedException HT._wait_request_head!(state, writer, Int64(1))
+@testset "HTTP request head is written without reading the body" begin
+    # `roundtrip!` sends the head itself and reads the response right after;
+    # only the body is left to the upload task (#1582).
+    plan = HT._ProxyPlan(HT._ProxyPlanMode.DIRECT, nothing, "example.com", "http://example.com")
+    for (content_length, chunked) in ((5, false), (-1, true))
+        body = HT.CallbackBody(dst -> error("the head was written with the body"), () -> nothing)
+        request = HT.Request("PUT", "/upload"; host = "example.com", body = body, content_length = content_length)
+        io = IOBuffer()
+        use_chunked, _ = HT._send_request_head!(IOBuffer(), io, request, plan)
+        @test use_chunked == chunked
+        head = HT.read_request(IOBuffer(take!(io)))
+        @test head.method == "PUT"
+        @test head.content_length == content_length
+    end
 end
 
 @testset "HTTP transport waiter uses deterministic wake state" begin
