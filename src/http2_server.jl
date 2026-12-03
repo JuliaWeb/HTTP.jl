@@ -71,6 +71,8 @@ mutable struct _H2SendWindowState
     const idle_timeout_ns::Int64
     @atomic idle_deadline_ns::Int64
     @atomic closed::Bool
+    # Ends waits for send credit at the write deadline.
+    const deadline_watch::_DeadlineWatch
 end
 
 function _H2SendWindowState(write_timeout_ns::Integer=0, idle_timeout_ns::Integer=0)
@@ -89,6 +91,7 @@ function _H2SendWindowState(write_timeout_ns::Integer=0, idle_timeout_ns::Intege
         Int64(idle_timeout_ns),
         Int64(0),
         false,
+        _DeadlineWatch(),
     )
 end
 
@@ -264,6 +267,8 @@ function _fail_h2_send_window_state!(send_state::_H2SendWindowState)::Nothing
     finally
         unlock(send_state.state_lock)
     end
+    # Waits for send credit fail from now on; this ends the watcher of the woken ones.
+    _close_deadline_watch!(send_state.deadline_watch)
     return nothing
 end
 
@@ -366,24 +371,15 @@ function _apply_h2_window_update!(send_state::_H2SendWindowState, frame::WindowU
     return false
 end
 
+# Waits once for `window_condition`; the caller rechecks the windows. Callers hold
+# `state_lock`.
 function _wait_h2_send_window_locked!(
     send_state::_H2SendWindowState,
     deadline_ns::Int64;
     clock_ns::Function=time_ns,
-    wait_ns::Function=IOPoll.sleep_ns,
 )::Nothing
-    if deadline_ns == 0
-        wait(send_state.window_condition)
-        return nothing
-    end
-    remaining_ns = deadline_ns - Int64(clock_ns())
-    remaining_ns <= 0 && throw(IOPoll.DeadlineExceededError())
-    unlock(send_state.state_lock)
-    try
-        wait_ns(min(remaining_ns, Int64(1_000_000)))
-    finally
-        lock(send_state.state_lock)
-    end
+    deadline_ns != 0 && Int64(clock_ns()) >= deadline_ns && throw(IOPoll.DeadlineExceededError())
+    _wait_until!(send_state.deadline_watch, send_state.window_condition, deadline_ns)
     return nothing
 end
 

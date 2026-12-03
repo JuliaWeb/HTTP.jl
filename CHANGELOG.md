@@ -19,6 +19,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written by the upload task. A request with `Expect: 100-continue` also sends
   its body as soon as `100 Continue` arrives, instead of up to a millisecond
   later. ([#1582])
+- An HTTP/2 request with a timeout (`request_timeout`, `read_idle_timeout`,
+  `response_header_timeout`, or `write_idle_timeout`) no longer waits up to a
+  millisecond extra each time it waits for its response headers, a body chunk,
+  or flow-control credit: a small request took about 1.2 ms instead of 0.1 ms,
+  and a 1 MiB transfer 20 to 40 ms instead of 2 to 4 ms. These waits polled every
+  millisecond and now wake as soon as the data arrives. The same holds for an
+  HTTP/2 server's response writes with `write_timeout`, and for an HTTP/1
+  request with a timeout that waits for a connection at `max_conns_per_host`.
+  ([#1588])
+- An HTTP/2 request that starts at the moment its connection closes after the
+  server stops sending no longer waits forever for a response. The request could
+  open its stream after the connection had checked that all streams were done
+  and before it was marked closed, so nothing ever ended that stream. Such a
+  request now fails at once with `HTTP/2 connection is closed`. ([#1588])
 
 ## [v2.17.1] - 2026-12-01
 
@@ -1931,3 +1945,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1581]: https://github.com/JuliaWeb/HTTP.jl/issues/1581
 [#1582]: https://github.com/JuliaWeb/HTTP.jl/issues/1582
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
+[#1588]: https://github.com/JuliaWeb/HTTP.jl/issues/1588

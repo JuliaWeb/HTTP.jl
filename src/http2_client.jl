@@ -218,6 +218,8 @@ mutable struct H2Connection
     frame_buf::Vector{UInt8}
     # Encoding space for WINDOW_UPDATE frames. Guarded by `write_lock`.
     window_update_buf::Vector{UInt8}
+    # Ends the waits on this connection's conditions that have a deadline.
+    const deadline_watch::_DeadlineWatch
 end
 
 """
@@ -315,17 +317,6 @@ end
     return conn.peer_max_send_frame_size
 end
 
-@inline function _h2_send_window_ready_locked(conn::H2Connection, stream_id::UInt32)::Bool
-    (@atomic :acquire conn.closed) && return true
-    conn.conn_error !== nothing && return true
-    # A send-closed or unregistered stream will never receive more window
-    # credit; report ready so the waiter re-checks and aborts.
-    stream_id in conn.send_closed_streams && return true
-    haskey(conn.stream_send_window, stream_id) || return true
-    stream_window = conn.stream_send_window[stream_id]
-    return stream_window > 0 && conn.conn_send_window > 0
-end
-
 """
     _mark_h2_send_closed!(conn, stream_id)
 
@@ -355,33 +346,15 @@ end
     end
 end
 
+# Waits once for `window_condition`; the caller rechecks the windows. Callers hold
+# `state_lock`.
 function _wait_h2_send_window_locked!(
     conn::H2Connection,
-    stream_id::UInt32,
     deadline_ns::Int64;
     clock_ns::Function=time_ns,
-    wait_for::Function=IOPoll.timedwait,
 )::Nothing
-    if deadline_ns == 0
-        wait(conn.window_condition)
-        return nothing
-    end
-    remaining_ns = deadline_ns - Int64(clock_ns())
-    remaining_ns <= 0 && throw(IOPoll.DeadlineExceededError())
-    unlock(conn.state_lock)
-    try
-        status = wait_for(() -> begin
-            lock(conn.state_lock)
-            try
-                return _h2_send_window_ready_locked(conn, stream_id)
-            finally
-                unlock(conn.state_lock)
-            end
-        end, remaining_ns / 1.0e9; pollint=0.001)
-        status == :timed_out && throw(IOPoll.DeadlineExceededError())
-    finally
-        lock(conn.state_lock)
-    end
+    deadline_ns != 0 && Int64(clock_ns()) >= deadline_ns && throw(IOPoll.DeadlineExceededError())
+    _wait_until!(conn.deadline_watch, conn.window_condition, deadline_ns)
     return nothing
 end
 
@@ -404,7 +377,7 @@ function _reserve_send_window!(conn::H2Connection, stream_id::UInt32, wanted::In
             if stream_window <= 0 || conn.conn_send_window <= 0
                 # Both the connection-level and per-stream windows must allow
                 # progress. The read loop replenishes these via WINDOW_UPDATE.
-                _wait_h2_send_window_locked!(conn, stream_id, deadline_ns)
+                _wait_h2_send_window_locked!(conn, deadline_ns)
                 continue
             end
             allowed = min(Int64(wanted), conn.conn_send_window, stream_window, Int64(_h2_max_data_frame_size(conn)))
@@ -511,16 +484,39 @@ end
     return err === nothing ? ProtocolError("HTTP/2 connection failed") : (err::ProtocolError)
 end
 
-function _all_streams_done(conn::H2Connection)::Bool
+"""
+    _close_h2_if_streams_done!(conn; on_streams_done=Returns(nothing)) -> Bool
+
+Close `conn` if every registered stream is done, and return whether it is closed
+now. The read loop calls it when it can read no more frames: responses that are
+already complete stay readable, so only a connection with an unfinished stream
+needs `_fail_h2_connection!`.
+
+One `state_lock` hold covers the check and the close, and
+`_try_register_stream_locked!` checks `closed` under the same lock, so a stream
+is either registered before the check (and counted by it) or refused. A stream
+that registered between the two would wait forever for frames nobody reads.
+
+`on_streams_done` runs under the lock once the streams are found done, before
+the connection is marked closed; tests use it to act at that point.
+"""
+function _close_h2_if_streams_done!(conn::H2Connection; on_streams_done::F=Returns(nothing))::Bool where {F}
     lock(conn.state_lock)
     try
+        (@atomic :acquire conn.closed) && return true
         for state in values(conn.streams)
             state.stream_done || return false
         end
-        return true
+        on_streams_done()
+        @atomic :release conn.closed = true
+        # Wake waits for a stream slot or flow-control credit; they recheck `closed`.
+        notify(conn.window_condition; all=true)
+        notify(conn.stream_condition; all=true)
     finally
         unlock(conn.state_lock)
     end
+    _close_h2_transports!(conn)
+    return true
 end
 
 @inline function _throw_stream_error(conn::H2Connection, state::H2StreamState)::Nothing
@@ -679,15 +675,6 @@ function _h2_conn_reusable(conn::H2Connection)::Bool
     end
 end
 
-# Whether a stream-slot waiter has something to act on. Callers hold `state_lock`.
-function _h2_stream_slot_ready_locked(conn::H2Connection, ctx::RequestContext)::Bool
-    canceled(ctx) && return true
-    (@atomic :acquire conn.closed) && return true
-    conn.conn_error === nothing || return true
-    (!conn.accepting_new_streams || conn.next_stream_id > conn.peer_goaway_last_stream_id) && return true
-    return length(conn.streams) < conn.peer_max_concurrent_streams
-end
-
 """
     _wait_for_stream_slot!(conn, request)
 
@@ -717,19 +704,8 @@ function _wait_for_stream_slot!(conn::H2Connection, request::Request)
                 _on_cancel!(ctx, wake)
                 continue
             end
-            if deadline_ns == 0
-                wait(conn.stream_condition)
-                continue
-            end
-            remaining_ns = deadline_ns - Int64(time_ns())
-            remaining_ns <= 0 && throw(IOPoll.DeadlineExceededError())
-            unlock(conn.state_lock)
-            try
-                IOPoll.timedwait(() -> lock(() -> _h2_stream_slot_ready_locked(conn, ctx), conn.state_lock),
-                    remaining_ns / 1.0e9; pollint=0.001)
-            finally
-                lock(conn.state_lock)
-            end
+            deadline_ns != 0 && Int64(time_ns()) >= deadline_ns && throw(IOPoll.DeadlineExceededError())
+            _wait_until!(conn.deadline_watch, conn.stream_condition, deadline_ns)
         end
     finally
         unlock(conn.state_lock)
@@ -876,6 +852,9 @@ function _close_h2_if_drained!(conn::H2Connection)
 end
 
 function _close_h2_transports!(conn::H2Connection)
+    # Every close path marks the connection closed first, so the waits this
+    # wakes end there.
+    _close_deadline_watch!(conn.deadline_watch)
     if conn.secure
         if conn.tls !== nothing
             @try_ignore TLS.close(conn.tls::TLS.Conn)
@@ -1367,12 +1346,7 @@ function _run_h2_read_loop!(conn::H2Connection)
             _process_incoming_frame!(conn, frame)
         end
     catch err
-        (@atomic :acquire conn.closed) && return nothing
-        if _all_streams_done(conn)
-            @atomic :release conn.closed = true
-            _close_h2_transports!(conn)
-            return nothing
-        end
+        _close_h2_if_streams_done!(conn) && return nothing
         _fail_h2_connection!(conn, ProtocolError("HTTP/2 read loop failed", err::Exception))
         return nothing
     finally
@@ -1559,6 +1533,7 @@ function _connect_h2_from_tcp!(
             false,
             UInt8[],
             Vector{UInt8}(undef, 26),
+            _DeadlineWatch(),
         )
         _verify_h2_alpn!(conn)
         _write_all_h2!(conn, _H2_PREFACE)
@@ -1917,34 +1892,17 @@ end
     return nothing
 end
 
-function _wait_h2_body_progress!(state::H2StreamState, deadline_ns::Int64)::Nothing
-    while true
-        remaining_ns = deadline_ns - Int64(time_ns())
-        remaining_ns <= 0 && throw(IOPoll.DeadlineExceededError())
-        status = IOPoll.timedwait(() -> begin
-            lock(state.lock)
-            try
-                (_stream_failed(state) || state.stream_done) && return true
-                return _stream_available_bytes(state) > 0
-            finally
-                unlock(state.lock)
-            end
-        end, remaining_ns / 1.0e9; pollint=0.001)
-        status == :timed_out && throw(IOPoll.DeadlineExceededError())
-        return nothing
-    end
-end
-
 function body_read!(body::H2Body, dst::AbstractVector{UInt8})::Int
     isempty(dst) && return 0
     body_closed(body) && return 0
+    # The read deadline for this call, set when it first has to wait; -1 until then.
+    wait_deadline_ns = Int64(-1)
     while true
         nread = 0
         unread = 0
         done = false
         too_many = false
         terminal_error::Union{Nothing,Exception} = nothing
-        wait_deadline_ns = Int64(0)
         lock(body.state.lock)
         try
             available = _stream_available_bytes(body.state)
@@ -1977,17 +1935,13 @@ function body_read!(body::H2Body, dst::AbstractVector{UInt8})::Int
                 end
             else
                 _throw_stream_error(body.conn, body.state)
-                deadline_ns = _request_read_deadline_ns(body.request)
-                if deadline_ns == 0
-                    wait(body.state.condition)
-                else
-                    wait_deadline_ns = deadline_ns
-                end
+                wait_deadline_ns < 0 && (wait_deadline_ns = _request_read_deadline_ns(body.request))
+                wait_deadline_ns != 0 && Int64(time_ns()) >= wait_deadline_ns && throw(IOPoll.DeadlineExceededError())
+                _wait_until!(body.conn.deadline_watch, body.state.condition, wait_deadline_ns)
             end
         finally
             unlock(body.state.lock)
         end
-        wait_deadline_ns == 0 || (_wait_h2_body_progress!(body.state, wait_deadline_ns); continue)
         if terminal_error !== nothing
             @atomic :release body.closed = true
             _clear_h2_cancel_callback!(body)
@@ -2059,37 +2013,17 @@ function body_close!(body::H2Body)
     return nothing
 end
 
-function _wait_stream_headers!(conn::H2Connection, state::H2StreamState, deadline_ns::Int64)
-    if deadline_ns == 0
-        lock(state.lock)
-        try
-            while !state.headers_complete && !state.stream_done && !_stream_failed(state)
-                wait(state.condition)
-            end
-        finally
-            unlock(state.lock)
+function _wait_stream_headers!(conn::H2Connection, state::H2StreamState, deadline_ns::Int64; clock_ns::Function=time_ns)
+    lock(state.lock)
+    try
+        while !state.headers_complete && !state.stream_done && !_stream_failed(state)
+            deadline_ns != 0 && Int64(clock_ns()) >= deadline_ns && throw(IOPoll.DeadlineExceededError())
+            _wait_until!(conn.deadline_watch, state.condition, deadline_ns)
         end
-        return nothing
+    finally
+        unlock(state.lock)
     end
-    while true
-        lock(state.lock)
-        try
-            (state.headers_complete || state.stream_done || _stream_failed(state)) && return nothing
-        finally
-            unlock(state.lock)
-        end
-        remaining_ns = deadline_ns - Int64(time_ns())
-        remaining_ns <= 0 && throw(IOPoll.DeadlineExceededError())
-        status = IOPoll.timedwait(() -> begin
-            lock(state.lock)
-            try
-                return state.headers_complete || state.stream_done || _stream_failed(state)
-            finally
-                unlock(state.lock)
-            end
-        end, remaining_ns / 1.0e9; pollint=0.001)
-        status == :timed_out && throw(IOPoll.DeadlineExceededError())
-    end
+    return nothing
 end
 
 function _h2_roundtrip_incoming!(

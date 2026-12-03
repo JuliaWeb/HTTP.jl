@@ -266,6 +266,8 @@ mutable struct Transport
     conns_per_host::Dict{String,Int}
     @atomic idle_total::Int
     @atomic closed::Bool
+    # Ends `waiters` waits at their request deadlines.
+    const deadline_watch::_DeadlineWatch
 end
 
 mutable struct H1Body <: AbstractBody
@@ -350,6 +352,7 @@ function Transport(;
         Dict{String,Int}(),
         0,
         false,
+        _DeadlineWatch(),
     )
 end
 
@@ -753,7 +756,6 @@ function _wait_for_conn!(
     waiter::_ConnWaiter,
     deadline_ns::Int64;
     clock_ns::Function=time_ns,
-    wait_for::Function=IOPoll.timedwait,
 )
     while true
         state = @atomic :acquire waiter.state
@@ -766,12 +768,7 @@ function _wait_for_conn!(
         elseif state == _CONN_WAITER_CANCELED
             throw(IOPoll.DeadlineExceededError())
         end
-        if deadline_ns == 0
-            wait(waiter.signal)
-            continue
-        end
-        now_ns = Int64(clock_ns())
-        if now_ns >= deadline_ns
+        if deadline_ns != 0 && Int64(clock_ns()) >= deadline_ns
             lock(transport.lock)
             try
                 if _waiter_waiting(waiter)
@@ -784,8 +781,7 @@ function _wait_for_conn!(
             end
             continue
         end
-        timeout_s = min((deadline_ns - now_ns) / 1.0e9, 0.05)
-        wait_for(() -> (@atomic :acquire waiter.state) != _CONN_WAITER_WAITING, timeout_s; pollint=0.001)
+        _wait_until!(transport.deadline_watch, waiter.signal, deadline_ns)
     end
 end
 
@@ -1430,6 +1426,9 @@ function Base.close(transport::Transport)
     end
     _close_owned_conns!(transport, to_close)
     foreach(_notify_waiter!, waiters_to_notify)
+    # Every waiter now has an error to take, and new requests fail; this ends
+    # the watcher of the waiters' deadlines.
+    _close_deadline_watch!(transport.deadline_watch)
     return nothing
 end
 

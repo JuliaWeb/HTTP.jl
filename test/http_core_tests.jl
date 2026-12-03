@@ -794,3 +794,76 @@ end
         @test endswith(String(take!(wire)), "\r\n\r\n")
     end
 end
+
+@testset "deadline watch wakes waits whose deadline passed" begin
+    watch = HT._DeadlineWatch()
+    near = Threads.Condition()
+    far = Threads.Condition()
+    far_task = errormonitor(Threads.@spawn lock(() -> HT._wait_until!(watch, far, typemax(Int64)), far))
+    while !istaskdone(far_task) && lock(() -> isempty(watch.conds), watch.lock)
+        yield()
+    end
+    # An absolute deadline that has passed: the watcher wakes this wait, keeps
+    # the far one, and re-arms for it.
+    lock(() -> HT._wait_until!(watch, near, Int64(1)), near)
+    lock(watch.lock)
+    try
+        @test watch.deadlines == [typemax(Int64)]
+        @test watch.armed_ns == typemax(Int64)
+        @test watch.timer !== nothing
+    finally
+        unlock(watch.lock)
+    end
+    # Events too.
+    HT._wait_until!(watch, Threads.Event(), Int64(1))
+    # Closing the watch wakes the far wait and ends the watcher.
+    HT._close_deadline_watch!(watch)
+    fetch(far_task)
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
+    # A wait that starts on a closed watch still ends at its deadline: it starts
+    # a new watcher, which ends with it.
+    HT._close_deadline_watch!(watch)
+    lock(() -> HT._wait_until!(watch, near, Int64(1)), near)
+    HT._wait_until!(watch, Threads.Event(), Int64(1))
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
+end
+
+@testset "deadline watch wakes every wait when its watcher fails" begin
+    watch = HT._DeadlineWatch()
+    far = Threads.Condition()
+    far_task = errormonitor(Threads.@spawn lock(() -> HT._wait_until!(watch, far, typemax(Int64)), far))
+    while !istaskdone(far_task) && lock(() -> isempty(watch.conds), watch.lock)
+        yield()
+    end
+    # Break the registration table, so the watcher's next round throws while it
+    # holds the watch lock, then fire its timer.
+    lock(watch.lock)
+    try
+        empty!(watch.deadlines)
+        @test Reseau.IOPoll.schedule_timer!(watch.timer::Reseau.IOPoll.TimerState, Int64(1))
+    finally
+        unlock(watch.lock)
+    end
+    # The failing watcher wakes the wait and leaves the watch without a watcher.
+    fetch(far_task)
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    lock(watch.lock)
+    try
+        @test isempty(watch.conds)
+        @test isempty(watch.deadlines)
+        @test watch.armed_ns == 0
+    finally
+        unlock(watch.lock)
+    end
+    # Later waits get a new watcher and still end at their deadline.
+    lock(() -> HT._wait_until!(watch, far, Int64(1)), far)
+    @test lock(() -> isempty(watch.conds), watch.lock)
+end
