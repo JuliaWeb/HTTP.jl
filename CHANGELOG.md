@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open its stream after the connection had checked that all streams were done
   and before it was marked closed, so nothing ever ended that stream. Such a
   request now fails at once with `HTTP/2 connection is closed`. ([#1588])
+- An HTTP/2 request whose timeout passes while it waits to write its headers or
+  a body chunk no longer closes the connection under every other request on
+  it. The write failed at once, and the client treated that like a frame cut
+  short; other responses failed with `HTTP/2 write failed (caused by: i/o
+  timeout)` or `HTTP/2 connection is closed`. Now only the late request fails,
+  with its timeout, and send window it reserved goes back. ([#1591])
 
 ## [v2.17.1] - 2026-12-01
 
@@ -1946,3 +1952,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1582]: https://github.com/JuliaWeb/HTTP.jl/issues/1582
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
 [#1588]: https://github.com/JuliaWeb/HTTP.jl/issues/1588
+[#1591]: https://github.com/JuliaWeb/HTTP.jl/issues/1591
