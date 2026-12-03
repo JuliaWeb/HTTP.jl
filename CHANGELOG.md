@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTTP/2 server's response writes with `write_timeout`, and for an HTTP/1
   request with a timeout that waits for a connection at `max_conns_per_host`.
   ([#1588])
+- An HTTP/2 request that starts at the moment its connection closes after the
+  server stops sending no longer waits forever for a response. The request could
+  open its stream after the connection had checked that all streams were done
+  and before it was marked closed, so nothing ever ended that stream. Such a
+  request now fails at once with `HTTP/2 connection is closed`. ([#1588])
 
 ## [v2.17.1] - 2026-12-01
 

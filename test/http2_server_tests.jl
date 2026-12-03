@@ -2509,9 +2509,12 @@ end
     end
     @test fetch(task) == 30
     @test isempty(send_state.deadline_watch.conds)
-    # Closing the connection's send state ends the watch with it.
     HT._fail_h2_send_window_state!(send_state)
-    @test lock(() -> send_state.deadline_watch.closed, send_state.deadline_watch.lock)
+    # Closing the connection's send state wakes the watcher, which ends once it finds no registration.
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
 end
 
 @testset "HTTP/2 server writes ignore a write deadline left on the connection" begin

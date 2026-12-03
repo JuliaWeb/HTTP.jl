@@ -1426,7 +1426,8 @@ function Base.close(transport::Transport)
     end
     _close_owned_conns!(transport, to_close)
     foreach(_notify_waiter!, waiters_to_notify)
-    # Every waiter now has an error to take, and new requests fail.
+    # Every waiter now has an error to take, and new requests fail; this ends
+    # the watcher of the waiters' deadlines.
     _close_deadline_watch!(transport.deadline_watch)
     return nothing
 end

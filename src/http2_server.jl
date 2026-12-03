@@ -267,7 +267,7 @@ function _fail_h2_send_window_state!(send_state::_H2SendWindowState)::Nothing
     finally
         unlock(send_state.state_lock)
     end
-    # Waits for send credit fail from now on, so none needs a deadline.
+    # Waits for send credit fail from now on; this ends the watcher of the woken ones.
     _close_deadline_watch!(send_state.deadline_watch)
     return nothing
 end

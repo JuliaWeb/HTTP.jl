@@ -172,7 +172,12 @@ end
     finally
         close(transport)
     end
-    @test lock(() -> transport.deadline_watch.closed, transport.deadline_watch.lock)
+    # Closing the transport wakes the watcher, which ends once it finds no registration.
+    watch = transport.deadline_watch
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
 end
 
 @testset "HTTP client transport handles duplicate concurrent requests" begin

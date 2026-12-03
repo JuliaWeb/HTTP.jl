@@ -835,7 +835,12 @@ end
         close(h2_conn)
         HTTP.@try_ignore NC.close(listener)
     end
-    @test lock(() -> h2_conn.deadline_watch.closed, h2_conn.deadline_watch.lock)
+    # Closing the connection wakes the watcher, which ends once it finds no registration.
+    watch = h2_conn.deadline_watch
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
 end
 
 @testset "HTTP/2 client write_idle_timeout bounds flow-control stalls" begin
@@ -3319,6 +3324,75 @@ end
         @test isempty(conn.deadline_watch.conds)
     finally
         HT._close_deadline_watch!(conn.deadline_watch)
+        cleanup()
+    end
+end
+
+@testset "HTTP/2 read loop exit refuses or fails a stream that registers while it closes" begin
+    # The read loop can read no more frames and every stream is done, so it
+    # closes the connection. A stream must not register between that check and
+    # the close: no one would fail it, and its request would wait forever.
+    conn, cleanup = _build_bare_h2_connection()
+    try
+        in_window = Channel{Nothing}(1)
+        release = Channel{Nothing}(1)
+        closer = errormonitor(Threads.@spawn HT._close_h2_if_streams_done!(
+            conn;
+            on_streams_done = () -> (put!(in_window, nothing); take!(release)),
+        ))
+        take!(in_window)
+        # The closer is between its check and the close. Registration needs
+        # `state_lock`, which the closer holds until the connection is closed.
+        late = nothing
+        if trylock(conn.state_lock)
+            try
+                late = HT._try_register_stream_locked!(conn)
+            finally
+                unlock(conn.state_lock)
+            end
+        end
+        @test late === nothing
+        request = errormonitor(Threads.@spawn try
+            HT._try_register_stream_locked!(conn)
+        catch err
+            err
+        end)
+        put!(release, nothing)
+        @test fetch(closer)
+        @test @atomic conn.closed
+        err = fetch(request)
+        @test err isa HT.ProtocolError
+        @test occursin("connection is closed", sprint(showerror, err))
+        # No stream is left that nobody will fail.
+        @test lock(() -> all(state -> state.stream_done, values(conn.streams)), conn.state_lock)
+    finally
+        cleanup()
+    end
+end
+
+@testset "HTTP/2 read loop exit keeps unfinished streams for the caller and wakes slot waiters" begin
+    # A stream that is not done keeps the connection open for the caller to fail,
+    # and a slot waiter wakes when the connection closes with its streams done.
+    conn, cleanup = _build_bare_h2_connection()
+    try
+        state = HT._try_register_stream_locked!(conn)::HT.H2StreamState
+        @test !HT._close_h2_if_streams_done!(conn)
+        @test !(@atomic conn.closed)
+        lock(() -> (state.stream_done = true), state.lock)
+        lock(() -> (conn.peer_max_concurrent_streams = 1), conn.state_lock)
+        slot_request = HT.Request("GET", "/"; host = "example.com", body = HT.EmptyBody(), content_length = 0)
+        waiter = errormonitor(Threads.@spawn try
+            HT._wait_for_stream_slot!(conn, slot_request)
+        catch err
+            err
+        end)
+        while !istaskdone(waiter) && lock(() -> isempty(conn.stream_condition.waitq), conn.state_lock)
+            yield()
+        end
+        @test HT._close_h2_if_streams_done!(conn)
+        @test fetch(waiter) isa HT.ProtocolError
+        @test HT._close_h2_if_streams_done!(conn)
+    finally
         cleanup()
     end
 end

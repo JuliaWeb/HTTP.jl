@@ -484,16 +484,39 @@ end
     return err === nothing ? ProtocolError("HTTP/2 connection failed") : (err::ProtocolError)
 end
 
-function _all_streams_done(conn::H2Connection)::Bool
+"""
+    _close_h2_if_streams_done!(conn; on_streams_done=Returns(nothing)) -> Bool
+
+Close `conn` if every registered stream is done, and return whether it is closed
+now. The read loop calls it when it can read no more frames: responses that are
+already complete stay readable, so only a connection with an unfinished stream
+needs `_fail_h2_connection!`.
+
+One `state_lock` hold covers the check and the close, and
+`_try_register_stream_locked!` checks `closed` under the same lock, so a stream
+is either registered before the check (and counted by it) or refused. A stream
+that registered between the two would wait forever for frames nobody reads.
+
+`on_streams_done` runs under the lock once the streams are found done, before
+the connection is marked closed; tests use it to act at that point.
+"""
+function _close_h2_if_streams_done!(conn::H2Connection; on_streams_done::F=Returns(nothing))::Bool where {F}
     lock(conn.state_lock)
     try
+        (@atomic :acquire conn.closed) && return true
         for state in values(conn.streams)
             state.stream_done || return false
         end
-        return true
+        on_streams_done()
+        @atomic :release conn.closed = true
+        # Wake waits for a stream slot or flow-control credit; they recheck `closed`.
+        notify(conn.window_condition; all=true)
+        notify(conn.stream_condition; all=true)
     finally
         unlock(conn.state_lock)
     end
+    _close_h2_transports!(conn)
+    return true
 end
 
 @inline function _throw_stream_error(conn::H2Connection, state::H2StreamState)::Nothing
@@ -829,8 +852,8 @@ function _close_h2_if_drained!(conn::H2Connection)
 end
 
 function _close_h2_transports!(conn::H2Connection)
-    # Every close path fails or finishes the streams first, so no wait is left
-    # that needs a deadline.
+    # Every close path marks the connection closed first, so the waits this
+    # wakes end there.
     _close_deadline_watch!(conn.deadline_watch)
     if conn.secure
         if conn.tls !== nothing
@@ -1323,12 +1346,7 @@ function _run_h2_read_loop!(conn::H2Connection)
             _process_incoming_frame!(conn, frame)
         end
     catch err
-        (@atomic :acquire conn.closed) && return nothing
-        if _all_streams_done(conn)
-            @atomic :release conn.closed = true
-            _close_h2_transports!(conn)
-            return nothing
-        end
+        _close_h2_if_streams_done!(conn) && return nothing
         _fail_h2_connection!(conn, ProtocolError("HTTP/2 read loop failed", err::Exception))
         return nothing
     finally
