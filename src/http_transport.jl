@@ -206,10 +206,14 @@ mutable struct _RequestWriteState
     @atomic writer_done::Bool
     # The upload's failure, set before the writer closes the connection over it.
     @atomic err::Union{Nothing,Exception}
+    # Wakes the upload task waiting for `100 Continue`: it fires at the wait's
+    # deadline, or at once when the response decides the wait.
+    continue_timer::Union{Nothing,IOPoll.TimerState}
 end
 
 function _RequestWriteState(expects_continue::Bool)
-    return _RequestWriteState(expects_continue, _REQUEST_WRITE_CONTINUE_PENDING, false, true, false, nothing)
+    continue_timer = expects_continue ? IOPoll.TimerState() : nothing
+    return _RequestWriteState(expects_continue, _REQUEST_WRITE_CONTINUE_PENDING, false, true, false, nothing, continue_timer)
 end
 
 """
@@ -443,15 +447,19 @@ end
     return @atomic :acquire write_state.continue_state
 end
 
-@inline function _request_write_mark_continue_allowed!(write_state::_RequestWriteState)::Nothing
-    @atomic :release write_state.continue_state = _REQUEST_WRITE_CONTINUE_ALLOWED
+# Records the answer to `Expect: 100-continue` and wakes the upload task.
+function _request_write_decide_continue!(write_state::_RequestWriteState, state::UInt8)::Nothing
+    @atomic :release write_state.continue_state = state
+    timer = write_state.continue_timer
+    timer === nothing || IOPoll.schedule_timer!(timer::IOPoll.TimerState, Int64(time_ns()))
     return nothing
 end
 
-@inline function _request_write_mark_continue_suppressed!(write_state::_RequestWriteState)::Nothing
-    @atomic :release write_state.continue_state = _REQUEST_WRITE_CONTINUE_SUPPRESSED
-    return nothing
-end
+@inline _request_write_mark_continue_allowed!(write_state::_RequestWriteState)::Nothing =
+    _request_write_decide_continue!(write_state, _REQUEST_WRITE_CONTINUE_ALLOWED)
+
+@inline _request_write_mark_continue_suppressed!(write_state::_RequestWriteState)::Nothing =
+    _request_write_decide_continue!(write_state, _REQUEST_WRITE_CONTINUE_SUPPRESSED)
 
 @inline function _request_write_should_stop(write_state::Union{Nothing,_RequestWriteState})::Bool
     write_state === nothing && return false
@@ -508,18 +516,21 @@ function _expect_continue_deadline_ns(timeout_ns::Int64, request_deadline::Int64
     return min(request_deadline, timeout_deadline)
 end
 
+# Waits until the response allows the body (`true`), suppresses it (`false`),
+# or the wait times out (`true`: send the body anyway).
 function _await_expect_continue!(write_state::_RequestWriteState, request::Request, request_deadline::Int64)::Bool
     deadline_ns = _expect_continue_deadline_ns(_request_expect_continue_timeout_ns(request), request_deadline)
+    timer = write_state.continue_timer::IOPoll.TimerState
+    # Arm before reading the state: an answer recorded after the read re-arms
+    # the timer for now, so the wait below ends at once.
+    armed = deadline_ns > Int64(time_ns()) && IOPoll.schedule_timer!(timer, deadline_ns)
     while true
         state = _request_write_continue_state(write_state)
         state == _REQUEST_WRITE_CONTINUE_ALLOWED && return true
         state == _REQUEST_WRITE_CONTINUE_SUPPRESSED && return false
-        remaining_ns = deadline_ns - Int64(time_ns())
-        remaining_ns <= 0 && return true
-        IOPoll.timedwait(() -> begin
-            state_now = _request_write_continue_state(write_state)
-            return state_now == _REQUEST_WRITE_CONTINUE_ALLOWED || state_now == _REQUEST_WRITE_CONTINUE_SUPPRESSED
-        end, remaining_ns / 1.0e9; pollint=0.001)
+        # Unarmed, the deadline has passed or the poller has stopped.
+        (armed && Int64(time_ns()) < deadline_ns) || return true
+        IOPoll.waittimer(timer)
     end
 end
 
