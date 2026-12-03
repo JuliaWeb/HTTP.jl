@@ -156,10 +156,28 @@ mutable struct Conn
     reused::Bool
     @atomic closed::Bool
     @atomic slot_released::Bool
+    # When the connection was opened or last returned to the pool, by `time_ns()`
+    # and by `_wall_time_ns()`; see `_idle_age_ns`.
     last_used_ns::Int64
+    last_used_wall_ns::Int64
     # Server-advertised keep-alive idle bound (`Keep-Alive: timeout=<s>`, less
     # `_KEEPALIVE_TIMEOUT_MARGIN_NS`) in ns; `0` when the peer gave no hint.
     keepalive_timeout_ns::Int64
+end
+
+# The wall-clock time in nanoseconds since the Unix epoch.
+_wall_time_ns()::Int64 = round(Int64, time() * 1.0e9)
+
+# How long a pooled connection has been idle: from `since_ns` (by `time_ns()`)
+# and `since_wall_ns` (by `_wall_time_ns()`) to now. `time_ns()` is not moved by
+# changes to the system time, but on Linux it stops while the machine is
+# suspended, as a Fly.io Machine or a sleeping laptop is. A connection left idle
+# through a 10-minute suspend looks only as old as the time the machine ran,
+# though the peer or a NAT has long since dropped it. The wall clock counts the
+# suspend. The idle age is the larger of the two, so neither a suspend nor the
+# system time being set back makes an old connection look new.
+@inline function _idle_age_ns(since_ns::Int64, since_wall_ns::Int64, now_ns::Int64, now_wall_ns::Int64)::Int64
+    return max(now_ns - since_ns, now_wall_ns - since_wall_ns)
 end
 
 const _CONN_WAITER_WAITING = UInt8(0)
@@ -216,7 +234,8 @@ connections.
 - `idle_timeout_ns`: how long, in nanoseconds, an idle HTTP/1 or HTTP/2
   connection stays reusable; `0` means no limit. Keep it below the idle timeout
   of NATs and load balancers on the path, often a few minutes, so that requests
-  are not sent on connections they dropped. A response header
+  are not sent on connections they dropped. Idle time includes time the machine
+  spent suspended or asleep. A response header
   `Keep-Alive: timeout=N` shortens it to `N - 1` seconds for that connection.
 - `max_line_bytes`, `max_header_bytes`: the longest HTTP/1 response line and the
   largest response head (and chunked trailers); a longer one fails the request
@@ -798,6 +817,7 @@ function _prepare_conn_for_reuse!(conn::Conn)
         conn.tcp === nothing || TCP.set_deadline!(conn.tcp::TCP.Conn, Int64(0))
     end
     conn.last_used_ns = time_ns()
+    conn.last_used_wall_ns = _wall_time_ns()
     return nothing
 end
 
@@ -1121,7 +1141,7 @@ function _new_conn_tcp!(
     connect_deadline_ns::Int64=Int64(0),
 )::Conn
     tcp = _new_tcp_conn!(plan, address, host_resolver, connect_deadline_ns)
-    return Conn(plan.pool_key, plan.first_hop_address, false, tcp, nothing, _ConnReader(tcp), IOBuffer(), false, false, false, time_ns(), Int64(0))
+    return Conn(plan.pool_key, plan.first_hop_address, false, tcp, nothing, _ConnReader(tcp), IOBuffer(), false, false, false, time_ns(), _wall_time_ns(), Int64(0))
 end
 
 function _new_conn_tls!(
@@ -1139,7 +1159,7 @@ function _new_conn_tls!(
         tls = TLS.client(tcp, cfg)
         connect_deadline_ns == 0 || TLS.set_deadline!(tls, connect_deadline_ns)
         TLS.handshake!(tls)
-        return Conn(plan.pool_key, plan.first_hop_address, true, tcp, tls, _ConnReader(tls), IOBuffer(), false, false, false, time_ns(), Int64(0))
+        return Conn(plan.pool_key, plan.first_hop_address, true, tcp, tls, _ConnReader(tls), IOBuffer(), false, false, false, time_ns(), _wall_time_ns(), Int64(0))
     catch err
         @try_ignore TCP.close(tcp)
         # Type TLS failures at the site where the phase is known: a TLSError
@@ -1150,13 +1170,13 @@ function _new_conn_tls!(
     end
 end
 
-function _evict_expired_idle_locked!(transport::Transport, key::String, now_ns::Int64)::Vector{Conn}
+function _evict_expired_idle_locked!(transport::Transport, key::String, now_ns::Int64, now_wall_ns::Int64)::Vector{Conn}
     idle_list = get(() -> nothing, transport.idle, key)
     idle_list === nothing && return Conn[]
     kept = Conn[]
     stale = Conn[]
     for conn in idle_list::Vector{Conn}
-        age_ns = now_ns - conn.last_used_ns
+        age_ns = _idle_age_ns(conn.last_used_ns, conn.last_used_wall_ns, now_ns, now_wall_ns)
         expired = (transport.idle_timeout_ns > 0 && age_ns > transport.idle_timeout_ns) ||
                   (conn.keepalive_timeout_ns > 0 && age_ns > conn.keepalive_timeout_ns)
         if _conn_closed(conn) || expired
@@ -1230,8 +1250,7 @@ function _acquire_conn!(
         lock(transport.lock)
         try
             _transport_closed(transport) && throw(ProtocolError("transport is closed"))
-            now_ns = Int64(time_ns())
-            append!(stale, _evict_expired_idle_locked!(transport, plan.pool_key, now_ns))
+            append!(stale, _evict_expired_idle_locked!(transport, plan.pool_key, Int64(time_ns()), _wall_time_ns()))
             idle_list = get(() -> nothing, transport.idle, plan.pool_key)
             while idle_list !== nothing && !isempty(idle_list::Vector{Conn})
                 conn = pop!(idle_list::Vector{Conn})

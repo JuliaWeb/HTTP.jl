@@ -527,6 +527,7 @@ function _acquire_h2_conn!(
         conns = get(() -> H2Connection[], client.h2_conns, key)
         idle_timeout_ns = client.transport.idle_timeout_ns
         now_ns = Int64(time_ns())
+        now_wall_ns = _wall_time_ns()
         i = 1
         while i <= length(conns)
             existing = conns[i]
@@ -534,7 +535,7 @@ function _acquire_h2_conn!(
             # considering them for reuse: a NAT or load balancer may have
             # silently dropped the flow, and the first read on such a
             # connection stalls until the kernel retransmission limit (#1331).
-            if _h2_conn_idle_expired(existing::H2Connection, idle_timeout_ns, now_ns)
+            if _h2_conn_idle_expired(existing::H2Connection, idle_timeout_ns, now_ns, now_wall_ns)
                 deleteat!(conns, i)
                 push!(to_close, existing::H2Connection)
                 continue
