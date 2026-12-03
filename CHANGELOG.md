@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open its stream after the connection had checked that all streams were done
   and before it was marked closed, so nothing ever ended that stream. Such a
   request now fails at once with `HTTP/2 connection is closed`. ([#1588])
+- The HTTP/2 client checks response DATA against the stream receive window it
+  advertised. It failed a stream only once more than 256 KiB of the body sat
+  unread, so a server that overran the window (65535 bytes by default) by less
+  was accepted, and whether an overrun was caught depended on how fast the body
+  was read. DATA padding counts against the window too (RFC 9113 §6.9.1), and a
+  stream buffers at most its window. ([#1589])
 
 ## [v2.17.1] - 2026-12-01
 
@@ -1946,3 +1952,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1582]: https://github.com/JuliaWeb/HTTP.jl/issues/1582
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
 [#1588]: https://github.com/JuliaWeb/HTTP.jl/issues/1588
+[#1589]: https://github.com/JuliaWeb/HTTP.jl/issues/1589
