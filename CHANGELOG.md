@@ -14,9 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a GOAWAY, or after another request on it timed out with no reply), when the
   server's `GOAWAY` says it did not process the stream, and, for an idempotent
   request, when the server closed the reused connection as the request started
-  (as HTTP/1 already did). About 1 in 100 such requests on shared or
-  idle-closing connections failed with `H2GoAwayError`, `HTTP/2 connection is
-  closed`, or `HTTP/2 read loop failed`. ([#1590])
+  (as HTTP/1 already did). These requests failed with `H2GoAwayError`,
+  `HTTP/2 connection is closed`, or `HTTP/2 read loop failed`: about 1 in 100
+  in a test where the server closes idle connections as requests start.
+  ([#1590])
 - A `HEAD` response whose handler returns an empty body no longer claims
   `Content-Length: 0`. The handler's own `Content-Length` header is kept, and
   without one the response has no `Content-Length` (RFC 9110 §8.6). A handler
