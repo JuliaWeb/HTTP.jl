@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- An HTTP/2 request that a pooled connection lost before the server saw it is
+  sent once more on a new connection, even with `retry = false`: when the
+  connection stopped taking streams just before the request opened one (after
+  a GOAWAY, or after another request on it timed out with no reply), when the
+  server's `GOAWAY` says it did not process the stream, and, for an idempotent
+  request, when the server closed the reused connection as the request started
+  (as HTTP/1 already did). About 1 in 100 such requests on shared or
+  idle-closing connections failed with `H2GoAwayError`, `HTTP/2 connection is
+  closed`, or `HTTP/2 read loop failed`. ([#1590])
 - A `HEAD` response whose handler returns an empty body no longer claims
   `Content-Length: 0`. The handler's own `Content-Length` header is kept, and
   without one the response has no `Content-Length` (RFC 9110 §8.6). A handler
@@ -1946,3 +1955,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1582]: https://github.com/JuliaWeb/HTTP.jl/issues/1582
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
 [#1588]: https://github.com/JuliaWeb/HTTP.jl/issues/1588
+[#1590]: https://github.com/JuliaWeb/HTTP.jl/issues/1590
