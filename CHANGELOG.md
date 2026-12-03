@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A response without `Content-Length` or chunking, such as one to an HTTP/1.0
+  request, whose body fails partway now ends with a connection reset instead
+  of a clean close, so the client sees it is incomplete (RFC 9112 §8). ([#1579])
+
 ## [v2.17.1] - 2026-12-01
 
 ### Fixed
@@ -1914,5 +1919,6 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1576]: https://github.com/JuliaWeb/HTTP.jl/issues/1576
 [#1577]: https://github.com/JuliaWeb/HTTP.jl/issues/1577
 [#1578]: https://github.com/JuliaWeb/HTTP.jl/issues/1578
+[#1579]: https://github.com/JuliaWeb/HTTP.jl/issues/1579
 [#1580]: https://github.com/JuliaWeb/HTTP.jl/issues/1580
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
