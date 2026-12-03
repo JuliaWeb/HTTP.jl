@@ -65,6 +65,14 @@ handler(req) = HEALTH
 A streamed body, such as an [`HTTP.CallbackBody`](@ref), can be sent only once.
 Sending it again gives the client a `500 Internal Server Error`.
 
+### HEAD requests
+
+The server never sends a body for a `HEAD` request. A handler can return the
+same response it returns for `GET`; the client gets that body's
+`Content-Length` without the body. A handler that skips building the body for
+`HEAD` can set the `Content-Length` header to the `GET` body's length itself.
+With an empty body and no such header, the response has no `Content-Length`.
+
 ## Stream Handlers
 
 A stream handler reads the request and writes the response itself:

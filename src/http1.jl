@@ -336,6 +336,17 @@ function _content_length_allowed_for_status(status::Integer)::Bool
     return _body_allowed_for_status(status)
 end
 
+# A HEAD response may send Content-Length only when it equals the length of the
+# body a GET would send (RFC 9110 §8.6). A known, non-empty body is that GET
+# body, which the server drops, so its length is sent. An empty body says
+# nothing about the GET body, since a handler may skip building it for HEAD:
+# the handler's own Content-Length header is sent as is, and without one the
+# response has no Content-Length.
+function _set_head_response_content_length!(headers::Headers, response::Response)::Nothing
+    response.content_length > 0 && setheader(headers, "Content-Length", string(response.content_length))
+    return nothing
+end
+
 function _read_exact!(io::IO, dst::AbstractVector{UInt8}, nbytes::Integer)::Int
     nbytes < 0 && throw(ArgumentError("nbytes must be >= 0"))
     nbytes == 0 && return 0
@@ -950,11 +961,7 @@ function _response_head(response::Response, response_to_head::Bool, peer_http10:
         removeheader(headers, "Transfer-Encoding")
     elseif response_to_head
         removeheader(headers, "Transfer-Encoding")
-        if response.content_length >= 0
-            setheader(headers, "Content-Length", string(response.content_length))
-        elseif !_response_has_body(response)
-            setheader(headers, "Content-Length", "0")
-        end
+        _set_head_response_content_length!(headers, response)
     elseif !use_chunked
         if response.content_length >= 0
             setheader(headers, "Content-Length", string(response.content_length))
