@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A `HEAD` response whose handler returns an empty body no longer claims
+  `Content-Length: 0`. The handler's own `Content-Length` header is kept, and
+  without one the response has no `Content-Length` (RFC 9110 §8.6). A handler
+  that returns the full `GET` body still gets that body's length. This applies
+  to `serve!` and `streamhandler`, over HTTP/1 and HTTP/2. ([#1581])
 - An HTTP/1 request with a body no longer waits about 1.3 ms before its
   response is read. The client polled every millisecond for its upload task to
   write the request head; it now writes the head itself, and only the body is
@@ -1923,5 +1928,6 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1577]: https://github.com/JuliaWeb/HTTP.jl/issues/1577
 [#1578]: https://github.com/JuliaWeb/HTTP.jl/issues/1578
 [#1580]: https://github.com/JuliaWeb/HTTP.jl/issues/1580
+[#1581]: https://github.com/JuliaWeb/HTTP.jl/issues/1581
 [#1582]: https://github.com/JuliaWeb/HTTP.jl/issues/1582
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583

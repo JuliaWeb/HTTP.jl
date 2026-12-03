@@ -1182,6 +1182,29 @@ end
     @test isempty(logger.logs)
 end
 
+@testset "HTTP/2 HEAD responses send only the GET body's Content-Length" for start in (HT.serve!, (h, args...; kw...) -> HT.listen!(HT.streamhandler(h), args...; kw...))
+    # As over HTTP/1: an empty HEAD body says nothing about the GET body (#1581).
+    server = start("127.0.0.1", 0; listenany = true) do request
+        head = request.method == "HEAD"
+        request.target == "/explicit" && return HT.Response(200, ["Content-Length" => "5"], head ? UInt8[] : Vector{UInt8}("hello"))
+        return HT.Response(200, head ? "" : "hello")
+    end
+    address = HT.server_addr(server)
+    conn = HT.connect_h2!(address; secure = false)
+    try
+        for (target, expected) in (("/explicit", "5"), ("/empty", nothing))
+            head_req = HT.Request("HEAD", target; host = address, body = HT.EmptyBody(), content_length = 0, proto_major = 2, proto_minor = 0)
+            head_res = HT.h2_roundtrip!(conn, head_req)
+            @test head_res.status == 200
+            @test (HT.hasheader(head_res.headers, "Content-Length") ? HT.header(head_res.headers, "Content-Length") : nothing) == expected
+            @test isempty(_read_all_h2_server(head_res.body))
+        end
+    finally
+        close(conn)
+        close(server)
+    end
+end
+
 @testset "HTTP/2 server stream handlers flush DATA before handler return" begin
     first_written = Channel{Nothing}(1)
     release = Channel{Nothing}(1)
