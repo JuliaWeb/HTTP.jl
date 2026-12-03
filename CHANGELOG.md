@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was accepted, and whether an overrun was caught depended on how fast the body
   was read. DATA padding counts against the window too (RFC 9113 §6.9.1), and a
   stream buffers at most its window. ([#1589])
+- `cancel!` ends an HTTP/1 request that is waiting for a connection at
+  `max_conns_per_host` at once, with its `CanceledError`. Before, the request
+  kept waiting until a connection freed up or its deadline passed. ([#1592])
 
 ## [v2.17.1] - 2026-12-01
 
@@ -1953,3 +1956,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
 [#1588]: https://github.com/JuliaWeb/HTTP.jl/issues/1588
 [#1589]: https://github.com/JuliaWeb/HTTP.jl/issues/1589
+[#1592]: https://github.com/JuliaWeb/HTTP.jl/issues/1592
