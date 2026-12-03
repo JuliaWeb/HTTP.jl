@@ -38,6 +38,14 @@ function Base.showerror(io::IO, err::H2GoAwayError)
     return nothing
 end
 
+# Thrown on the client pool's path when the connection took no stream for a
+# request: it had closed, failed, or stopped taking streams. Nothing of the
+# request was sent, so the pool may send it on another connection; `err` is the
+# error to report otherwise.
+struct _H2StreamNotOpenedError <: Exception
+    err::Exception
+end
+
 # RFC 9113 §7 error codes (0x0–0xd).
 const _H2_ERROR_CODE_NAMES = (
     "NO_ERROR", "PROTOCOL_ERROR", "INTERNAL_ERROR", "FLOW_CONTROL_ERROR",
@@ -746,7 +754,7 @@ function _try_register_stream_locked!(conn::H2Connection, claimed::Bool=false)::
 end
 
 """
-    _register_stream_and_send_headers!(conn, request, headers) -> H2StreamState
+    _register_stream_and_send_headers!(conn, request, headers; pending_slot_claimed=false, pooled=false) -> H2StreamState
 
 Allocate a fresh client stream id and emit the initial HEADERS (+ optional
 END_STREAM) frames for it as a single atomic step on the wire.
@@ -762,12 +770,17 @@ Concurrency-stream limits are honored by waiting for a slot OUTSIDE
 `write_lock` so the read loop can keep draining frames (and the body reader
 can release its window updates). After acquiring `write_lock` we re-check the
 slot; if a competing task burned it first, we drop `write_lock` and retry.
+
+With `pooled`, a connection that takes no stream (closed, failed, or draining
+after GOAWAY or `_retire_h2_if_unanswered!`) throws `_H2StreamNotOpenedError`
+wrapping the reason, so the client pool can send the request elsewhere.
 """
 function _register_stream_and_send_headers!(
     conn::H2Connection,
     request::Request,
     headers::Vector{HeaderField};
     pending_slot_claimed::Bool=false,
+    pooled::Bool=false,
 )::H2StreamState
     end_stream = request.body isa EmptyBody
     write_deadline_ns = _request_write_deadline_ns(request)
@@ -777,6 +790,7 @@ function _register_stream_and_send_headers!(
     # longer own it.
     pending_owned = pending_slot_claimed
     success = false
+    opened = false
     try
         while true
             _wait_for_stream_slot!(conn, request)
@@ -788,6 +802,7 @@ function _register_stream_and_send_headers!(
                 stream_state = _try_register_stream_locked!(conn, pending_owned)
                 if stream_state !== nothing
                     pending_owned = false
+                    opened = true
                     try
                         header_block = encode_header_block(conn.encoder, headers)
                         _write_h2_header_block_locked!(
@@ -813,6 +828,13 @@ function _register_stream_and_send_headers!(
             # Slot was burned by another task between `_wait_for_stream_slot!`
             # and our write_lock acquisition; wait for one to free and retry.
         end
+    catch err
+        # Before a stream exists, only the connection's refusals throw these;
+        # a deadline or cancellation ends the request.
+        if pooled && !opened && (err isa ProtocolError || err isa H2GoAwayError)
+            throw(_H2StreamNotOpenedError(err::Exception))
+        end
+        rethrow()
     finally
         if !success && pending_owned
             _release_h2_pending_slot!(conn)
@@ -2029,6 +2051,10 @@ function _wait_stream_headers!(conn::H2Connection, state::H2StreamState, deadlin
     return nothing
 end
 
+# Sends `request` on `conn` and returns once the response head arrives. `pooled`
+# marks a request from the client pool: a stream it gives up unanswered retires
+# the connection, and a connection that takes no stream for it throws
+# `_H2StreamNotOpenedError`.
 function _h2_roundtrip_incoming!(
     conn::H2Connection,
     request::Request;
@@ -2055,7 +2081,7 @@ function _h2_roundtrip_incoming!(
     # allocate an ID and then race to acquire write_lock, the wire order can be
     # inverted and the peer treats the lower-numbered stream as implicitly
     # closed (then sends GOAWAY when frames arrive on it).
-    stream_state = _register_stream_and_send_headers!(conn, request, headers; pending_slot_claimed)
+    stream_state = _register_stream_and_send_headers!(conn, request, headers; pending_slot_claimed, pooled)
     cancel_cb = let conn = conn, stream_state = stream_state, request_ctx = request_ctx
         () -> begin
             _set_stream_error!(stream_state, _canceled_error(request_ctx))

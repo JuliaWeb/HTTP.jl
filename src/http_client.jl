@@ -491,6 +491,9 @@ end
     return string("h2|", plan.pool_key)
 end
 
+# Returns a pooled HTTP/2 connection for `plan`, whether this call claimed a
+# stream slot on it, and whether it came from the pool (`false`: dialed here).
+# `fresh` skips the pooled connections and dials a new one.
 function _acquire_h2_conn!(
     client::Client,
     plan::_ProxyPlan,
@@ -500,7 +503,8 @@ function _acquire_h2_conn!(
     server_name::Union{Nothing,String}=nothing;
     allow_h1_alpn::Bool=false,
     auto_protocol::Bool=false,
-)::Tuple{H2Connection,Bool}
+    fresh::Bool=false,
+)::Tuple{H2Connection,Bool,Bool}
     key = _h2_key(plan)
     # Fail fast (and without touching `h2_lock`) when another task cached this
     # origin as HTTP/1.1 after our caller's `_use_h2` check.
@@ -547,12 +551,12 @@ function _acquire_h2_conn!(
                     deleteat!(conns, i)
                     continue
                 end
-            else
+            elseif !fresh
                 # Atomically claim a pending slot so a concurrent acquirer
                 # entering this loop doesn't see the same `existing` as
                 # available before our caller calls `_register_stream!`.
                 if _try_claim_h2_pending_slot!(existing::H2Connection)
-                    return existing::H2Connection, true
+                    return existing::H2Connection, true, true
                 end
                 # Lost the race for the last slot; fall through to evaluate
                 # remaining cached connections (and ultimately open a new one).
@@ -617,13 +621,93 @@ function _acquire_h2_conn!(
         claimed = _try_claim_h2_pending_slot!(conn::H2Connection)
         push!(conns, conn)
         client.h2_conns[key] = conns
-        return conn::H2Connection, claimed
+        return conn::H2Connection, claimed, false
     finally
         unlock(client.h2_lock)
         for culled in to_close
             @try_ignore begin
                 close(culled)
             end
+        end
+    end
+end
+
+"""
+    _h2_pooled_roundtrip_incoming!(client, plan, address, secure, request, server_name, auto_protocol)
+
+Send `request` on a pooled HTTP/2 connection and return the response head.
+
+A request that a connection taken from the pool lost before the server could act
+on it is sent once more, on a newly dialed connection, whatever the retry
+settings; HTTP/1 does the same for a reused connection the server closed:
+
+- the connection took no stream for it, because it had closed, failed, or
+  stopped taking streams (after a GOAWAY, or after a request on it timed out with
+  no reply), so nothing was sent;
+- the server's GOAWAY says it did not process the stream (RFC 9113 §6.8), and
+  the body can be sent again;
+- the connection closed or was reset before the response head, and the request
+  is idempotent with a body that can be sent again.
+
+A failure on a connection dialed for the request propagates.
+"""
+function _h2_pooled_roundtrip_incoming!(
+    client::Client,
+    plan::_ProxyPlan,
+    address::String,
+    secure::Bool,
+    request::Request,
+    server_name::Union{Nothing,String},
+    auto_protocol::Bool,
+)::_IncomingResponse
+    # Made before the first send consumes the body.
+    template = _retryable_request_body(request) ? _copy_request(request) : nothing
+    fresh = false
+    while true
+        conn, claimed, reused = _acquire_h2_conn!(
+            client,
+            plan,
+            address,
+            secure,
+            request,
+            server_name;
+            allow_h1_alpn=auto_protocol,
+            auto_protocol=auto_protocol,
+            fresh=fresh,
+        )
+        try
+            return _h2_roundtrip_incoming!(conn, request; pending_slot_claimed=claimed, pooled=true)
+        catch caught
+            not_opened = caught isa _H2StreamNotOpenedError
+            err = not_opened ? (caught::_H2StreamNotOpenedError).err : caught
+            if reused && not_opened
+                # The request was never sent, so it can go as it is.
+            elseif reused && template !== nothing && _h2_lost_request_error(err, request)
+                request = _copy_request(template::Request)
+            else
+                not_opened ? throw(err) : rethrow()
+            end
+            fresh = true
+        end
+    end
+end
+
+# Whether an HTTP/2 request that failed with `err` after its stream opened was
+# lost unprocessed: a GOAWAY says so (RFC 9113 §6.8), and for an idempotent
+# request, so does the connection closing or resetting under it.
+function _h2_lost_request_error(err, request::Request)::Bool
+    err isa H2GoAwayError && return true
+    _retryable_request_method(request.method) || return false
+    current = err
+    while true
+        if current isa ProtocolError
+            cause = (current::ProtocolError).err
+            cause === nothing && return false
+            current = cause::Exception
+        elseif current isa TLSTransportError
+            current = (current::TLSTransportError).cause
+        else
+            return _retryable_reused_conn_error(current)
         end
     end
 end
@@ -877,17 +961,15 @@ function _do_incoming!(
                     # requests on it; a failed connection is already closed and
                     # leaves the pool on the next acquire.
                     try
-                        conn, claimed = _acquire_h2_conn!(
+                        _h2_pooled_roundtrip_incoming!(
                             client,
                             proxy_plan,
                             current_address,
                             current_secure,
                             send_request,
-                            current_server_name;
-                            allow_h1_alpn=(protocol == :auto),
-                            auto_protocol=(protocol == :auto),
+                            current_server_name,
+                            protocol == :auto,
                         )
-                        _h2_roundtrip_incoming!(conn, send_request; pending_slot_claimed=claimed, pooled=true)
                     catch err
                         if protocol == :auto && _should_fallback_h2_to_h1(err)
                             _roundtrip_incoming!(
@@ -2411,7 +2493,9 @@ Redirects:
 
 Retries (see the client guide for the default rules):
 - `retry = true`: retry failed attempts. An idempotent request that fails on a
-  reused connection the server already closed is resent either way.
+  reused connection the server already closed is resent either way. Over HTTP/2
+  so is any request that a reused connection never sent, and one that the
+  server's `GOAWAY` says it did not process if its body can be sent again.
 - `retries = 4`: the most retries after the first attempt.
 - `retry_non_idempotent = false`: also retry methods other than `GET`, `HEAD`,
   `OPTIONS`, `TRACE`, `QUERY`, `PUT`, and `DELETE`.
