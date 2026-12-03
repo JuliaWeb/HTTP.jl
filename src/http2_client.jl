@@ -294,13 +294,21 @@ function _write_frame_h2_threadsafe!(conn::H2Connection, frame::AbstractFrame, w
     return nothing
 end
 
-# Writes pre-encoded request DATA frame bytes under the connection write lock.
-# A failed write can leave part of a frame on the wire, so it fails the
-# connection; other upload failures end only their own stream.
-function _write_bytes_h2_threadsafe!(conn::H2Connection, bytes::AbstractVector{UInt8}, write_deadline_ns::Int64)
+# Whether a request's write deadline (0: none) has passed.
+@inline _h2_write_deadline_passed(write_deadline_ns::Int64)::Bool =
+    write_deadline_ns != 0 && Int64(time_ns()) >= write_deadline_ns
+
+# Writes pre-encoded request DATA frame bytes under the connection write lock
+# and returns `true`, or `false` without writing when the request's deadline
+# passed while it waited for the lock. A failed write can leave part of a frame
+# on the wire, so it fails the connection; other upload failures end only their
+# own stream.
+function _write_bytes_h2_threadsafe!(conn::H2Connection, bytes::AbstractVector{UInt8}, write_deadline_ns::Int64)::Bool
     try
         lock(conn.write_lock)
         try
+            # The socket's deadline would fail the write before a byte went out.
+            _h2_write_deadline_passed(write_deadline_ns) && return false
             _set_h2_write_deadline!(conn, write_deadline_ns)
             _write_all_h2!(conn, bytes)
         finally
@@ -309,6 +317,20 @@ function _write_bytes_h2_threadsafe!(conn::H2Connection, bytes::AbstractVector{U
     catch err
         _fail_h2_connection!(conn, ProtocolError("HTTP/2 write failed", err::Exception))
         rethrow()
+    end
+    return true
+end
+
+# Gives back send window reserved for DATA that was not sent.
+function _return_send_window!(conn::H2Connection, stream_id::UInt32, nbytes::Int)
+    lock(conn.state_lock)
+    try
+        conn.conn_send_window += nbytes
+        haskey(conn.stream_send_window, stream_id) &&
+            (conn.stream_send_window[stream_id] += nbytes)
+        notify(conn.window_condition; all=true)
+    finally
+        unlock(conn.state_lock)
     end
     return nothing
 end
@@ -407,7 +429,10 @@ function _write_data_frames_h2!(conn::H2Connection, stream_id::UInt32, request::
         _encode_header_bytes!(framebuf, FrameHeader(chunk_len, FRAME_DATA,
             end_stream && final_chunk ? FLAG_END_STREAM : UInt8(0), stream_id))
         copyto!(framebuf, 10, data, offset, chunk_len)
-        _write_bytes_h2_threadsafe!(conn, @view(framebuf[1:(9 + chunk_len)]), write_deadline_ns)
+        if !_write_bytes_h2_threadsafe!(conn, @view(framebuf[1:(9 + chunk_len)]), write_deadline_ns)
+            _return_send_window!(conn, stream_id, chunk_len)
+            throw(IOPoll.DeadlineExceededError())
+        end
         offset += chunk_len
     end
     return true
@@ -783,6 +808,11 @@ function _register_stream_and_send_headers!(
             try
                 (@atomic :acquire conn.closed) && throw(ProtocolError("HTTP/2 connection is closed"))
                 conn.conn_error === nothing || throw(conn.conn_error::ProtocolError)
+                # A deadline that passed while the request waited for the lock
+                # fails only the request: the write would fail before a byte
+                # went out, and the HPACK encoder must not move for a block that
+                # is never sent, or the connection would have to fail.
+                _h2_write_deadline_passed(write_deadline_ns) && throw(IOPoll.DeadlineExceededError())
                 stream_state = _try_register_stream_locked!(conn, pending_owned)
                 if stream_state !== nothing
                     pending_owned = false
@@ -1674,7 +1704,8 @@ function _write_request_body_h2!(conn::H2Connection, stream_id::UInt32, request:
         end
         _h2_send_closed(conn, stream_id) && return false
         end_frame = _encode_header_bytes(FrameHeader(0, FRAME_DATA, FLAG_END_STREAM, stream_id))
-        _write_bytes_h2_threadsafe!(conn, end_frame, _request_write_deadline_ns(request))
+        _write_bytes_h2_threadsafe!(conn, end_frame, _request_write_deadline_ns(request)) ||
+            throw(IOPoll.DeadlineExceededError())
         return true
     finally
         @try_ignore body_close!(request.body)
