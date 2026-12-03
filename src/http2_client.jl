@@ -101,7 +101,9 @@ mutable struct H2StreamState
     response_trailers::Union{Nothing,Headers}
     body::Vector{UInt8}
     body_read_index::Int
-    max_buffered_bytes::Int
+    # The stream receive window this client advertised. Credit goes back only as
+    # the body is read, so the window left is this minus the unread bytes.
+    recv_window_size::Int
     headers_complete::Bool
     stream_done::Bool
     trailers_published::Bool
@@ -109,7 +111,7 @@ mutable struct H2StreamState
     stream_error::Union{Nothing,Exception}
 end
 
-function H2StreamState(stream_id::UInt32, max_buffered_bytes::Int=_H2_DEFAULT_MAX_BUFFERED_BYTES)
+function H2StreamState(stream_id::UInt32, recv_window_size::Int=_H2_DEFAULT_WINDOW_SIZE)
     lock = ReentrantLock()
     return H2StreamState(
         stream_id,
@@ -122,7 +124,7 @@ function H2StreamState(stream_id::UInt32, max_buffered_bytes::Int=_H2_DEFAULT_MA
         nothing,
         UInt8[],
         1,
-        max_buffered_bytes,
+        recv_window_size,
         false,
         false,
         false,
@@ -174,10 +176,10 @@ mutable struct H2Connection
     peer_goaway_last_stream_id::UInt32
     accepting_new_streams::Bool
     max_header_block_bytes::Int
-    # Per-stream receive buffer cap applied to every `H2StreamState` opened on
-    # this connection, at least the advertised stream window; DATA beyond it is
-    # a stream FLOW_CONTROL_ERROR. Configured at connect time; defaults to 256 KiB.
-    max_buffered_bytes::Int
+    # The stream receive window advertised in SETTINGS_INITIAL_WINDOW_SIZE
+    # (`HTTP2Settings.initial_window_size`), given to every `H2StreamState`
+    # opened on this connection.
+    recv_window_size::Int
     # CONTINUATION sequencing state, mirroring the server read loop. When a
     # HEADERS/CONTINUATION frame arrives without END_HEADERS, this records the
     # stream id whose header block is still open; the next frame on the
@@ -741,7 +743,7 @@ function _try_register_stream_locked!(conn::H2Connection, claimed::Bool=false)::
         length(conn.streams) < conn.peer_max_concurrent_streams || return nothing
         stream_id = conn.next_stream_id
         conn.next_stream_id += UInt32(2)
-        state = H2StreamState(stream_id, conn.max_buffered_bytes)
+        state = H2StreamState(stream_id, conn.recv_window_size)
         conn.streams[stream_id] = state
         conn.stream_send_window[stream_id] = conn.initial_stream_send_window
         claimed && (conn.pending_stream_count -= 1)
@@ -986,10 +988,11 @@ function _handle_stream_data!(conn::H2Connection, state::H2StreamState, frame::D
             # frame arriving before it, including between an informational (1xx)
             # header block and the final head, is malformed rather than body bytes.
             state.headers_complete || throw(ProtocolError("HTTP/2 DATA frame received before the response headers"))
-            if _stream_available_bytes(state) + length(frame.data) > state.max_buffered_bytes
-                # Credit goes back only as the body is read, and the stream's
-                # receive window is at most `max_buffered_bytes`, so a peer that
-                # respects flow control never gets here (RFC 9113 §6.9.1).
+            # The whole payload, padding included, counts against the window
+            # (RFC 9113 §6.9.1). Padding of earlier frames went back on arrival
+            # and read bytes as they were read, so the window left is the
+            # advertised one minus the unread bytes.
+            if _stream_available_bytes(state) + length(frame.data) + frame.padding > state.recv_window_size
                 overrun = true
                 refund = _take_unread_h2_body_bytes!(state) + length(frame.data)
                 state.stream_error === nothing && (state.stream_error = ProtocolError("HTTP/2 DATA exceeded the stream flow-control window"))
@@ -1543,7 +1546,7 @@ function _connect_h2_from_tcp!(
             typemax(UInt32),
             true,
             _H2_DEFAULT_MAX_HEADER_BLOCK_BYTES,
-            _h2_buffered_bytes(http2_settings),
+            http2_settings.initial_window_size,
             UInt32(0),
             nothing,
             UInt8[],
