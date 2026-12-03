@@ -125,15 +125,20 @@ end
     @test_throws ArgumentError HT.Transport(max_conns_per_host = -1)
 end
 
-@testset "HTTP request head wait propagates a failed writer without progress" begin
-    state = HT._RequestWriteState(false)
-    writer = Task(() -> error("writer failed before publishing progress"))
-    schedule(writer)
-    @test_throws TaskFailedException HT._wait_request_head!(state, writer, Int64(0))
-    @test !HT._request_write_head_written(state)
-    @test !HT._request_write_done(state)
-    @test istaskfailed(writer)
-    @test_throws TaskFailedException HT._wait_request_head!(state, writer, Int64(1))
+@testset "HTTP request head is written without reading the body" begin
+    # `roundtrip!` sends the head itself and reads the response right after;
+    # only the body is left to the upload task (#1582).
+    plan = HT._ProxyPlan(HT._ProxyPlanMode.DIRECT, nothing, "example.com", "http://example.com")
+    for (content_length, chunked) in ((5, false), (-1, true))
+        body = HT.CallbackBody(dst -> error("the head was written with the body"), () -> nothing)
+        request = HT.Request("PUT", "/upload"; host = "example.com", body = body, content_length = content_length)
+        io = IOBuffer()
+        use_chunked, _ = HT._send_request_head!(IOBuffer(), io, request, plan)
+        @test use_chunked == chunked
+        head = HT.read_request(IOBuffer(take!(io)))
+        @test head.method == "PUT"
+        @test head.content_length == content_length
+    end
 end
 
 @testset "HTTP transport waiter uses deterministic wake state" begin
@@ -768,6 +773,89 @@ end
         _wait_task!(server_task)
     finally
         close(transport)
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
+@testset "HTTP client transport closes the body when the request head cannot be written" begin
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    address = ND.join_host_port("127.0.0.1", Int(laddr.port))
+    transport = HT.Transport(; proxy = HT.ProxyConfig())
+    reads = Ref(0)
+    closes = Ref(0)
+    body = HT.CallbackBody(dst -> (reads[] += 1; 0), () -> (closes[] += 1))
+    headers = HT.Headers()
+    HT.appendheader(headers, "Bad Name" => "x")
+    request = HT.Request("POST", "/upload"; host = address, headers = headers, body = body, content_length = 1)
+    try
+        @test_throws HT.ProtocolError HT.roundtrip!(transport, address, request)
+        @test reads[] == 0
+        @test closes[] == 1
+    finally
+        close(transport)
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
+@testset "HTTP client transport stops a 100-continue upload when the final response comes first" begin
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    address = ND.join_host_port("127.0.0.1", Int(laddr.port))
+    server_task = errormonitor(Threads.@spawn begin
+        conn = NC.accept(listener)
+        try
+            request = HT.read_request(HT._ConnReader(conn))
+            @test HT.header(request.headers, "Expect") == "100-continue"
+            _write_all_tcp!(conn, collect(codeunits("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")))
+        finally
+            HTTP.@try_ignore NC.close(conn)
+        end
+        return nothing
+    end)
+    transport = HT.Transport(; proxy = HT.ProxyConfig())
+    reads = Ref(0)
+    body_closed = Base.Event()
+    body = HT.CallbackBody(dst -> (reads[] += 1; 0), () -> notify(body_closed))
+    headers = HT.Headers()
+    HT.setheader(headers, "Expect", "100-continue")
+    request = HT.Request("POST", "/upload"; host = address, headers = headers, body = body, content_length = 5)
+    try
+        response = HT.roundtrip!(transport, address, request)
+        @test response.status == 401
+        # The upload task wakes on the final response and ends without the body.
+        wait(body_closed)
+        @test reads[] == 0
+        _wait_task!(server_task)
+    finally
+        close(transport)
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
+@testset "HTTP client sends a 100-continue body once the wait times out" begin
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    address = ND.join_host_port("127.0.0.1", Int(laddr.port))
+    # The server never sends `100 Continue`; it reads the body and answers.
+    server_task = errormonitor(Threads.@spawn begin
+        conn = NC.accept(listener)
+        try
+            request = HT.read_request(HT._ConnReader(conn))
+            @test String(_read_all_transport_body_bytes(request.body)) == "hello"
+            _write_response_to_conn!(conn, request; body_text = "done", close_conn = true)
+        finally
+            HTTP.@try_ignore NC.close(conn)
+        end
+        return nothing
+    end)
+    try
+        response = HT.post("http://$(address)/upload", ["Expect" => "100-continue"], "hello";
+            expect_continue_timeout = 0.05, protocol = :h1, proxy = HT.ProxyConfig(), retry = false)
+        @test response.status == 200
+        @test String(response.body) == "done"
+        _wait_task!(server_task)
+    finally
         HTTP.@try_ignore NC.close(listener)
     end
 end

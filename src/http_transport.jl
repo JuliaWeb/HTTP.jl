@@ -203,14 +203,17 @@ mutable struct _RequestWriteState
     @atomic continue_state::UInt8
     @atomic stop_upload::Bool
     @atomic allow_writer_close::Bool
-    @atomic head_written::Bool
     @atomic writer_done::Bool
     # The upload's failure, set before the writer closes the connection over it.
     @atomic err::Union{Nothing,Exception}
+    # Wakes the upload task waiting for `100 Continue`: it fires at the wait's
+    # deadline, or at once when the response decides the wait.
+    continue_timer::Union{Nothing,IOPoll.TimerState}
 end
 
 function _RequestWriteState(expects_continue::Bool)
-    return _RequestWriteState(expects_continue, _REQUEST_WRITE_CONTINUE_PENDING, false, true, false, false, nothing)
+    continue_timer = expects_continue ? IOPoll.TimerState() : nothing
+    return _RequestWriteState(expects_continue, _REQUEST_WRITE_CONTINUE_PENDING, false, true, false, nothing, continue_timer)
 end
 
 """
@@ -444,15 +447,19 @@ end
     return @atomic :acquire write_state.continue_state
 end
 
-@inline function _request_write_mark_continue_allowed!(write_state::_RequestWriteState)::Nothing
-    @atomic :release write_state.continue_state = _REQUEST_WRITE_CONTINUE_ALLOWED
+# Records the answer to `Expect: 100-continue` and wakes the upload task.
+function _request_write_decide_continue!(write_state::_RequestWriteState, state::UInt8)::Nothing
+    @atomic :release write_state.continue_state = state
+    timer = write_state.continue_timer
+    timer === nothing || IOPoll.schedule_timer!(timer::IOPoll.TimerState, Int64(time_ns()))
     return nothing
 end
 
-@inline function _request_write_mark_continue_suppressed!(write_state::_RequestWriteState)::Nothing
-    @atomic :release write_state.continue_state = _REQUEST_WRITE_CONTINUE_SUPPRESSED
-    return nothing
-end
+@inline _request_write_mark_continue_allowed!(write_state::_RequestWriteState)::Nothing =
+    _request_write_decide_continue!(write_state, _REQUEST_WRITE_CONTINUE_ALLOWED)
+
+@inline _request_write_mark_continue_suppressed!(write_state::_RequestWriteState)::Nothing =
+    _request_write_decide_continue!(write_state, _REQUEST_WRITE_CONTINUE_SUPPRESSED)
 
 @inline function _request_write_should_stop(write_state::Union{Nothing,_RequestWriteState})::Bool
     write_state === nothing && return false
@@ -474,17 +481,6 @@ end
     return nothing
 end
 
-@inline function _request_write_mark_head_written!(write_state::Union{Nothing,_RequestWriteState})::Nothing
-    write_state === nothing && return nothing
-    @atomic :release (write_state::_RequestWriteState).head_written = true
-    return nothing
-end
-
-@inline function _request_write_head_written(write_state::Union{Nothing,_RequestWriteState})::Bool
-    write_state === nothing && return true
-    return @atomic :acquire (write_state::_RequestWriteState).head_written
-end
-
 @inline function _request_write_done(write_state::Union{Nothing,_RequestWriteState})::Bool
     write_state === nothing && return true
     return @atomic :acquire (write_state::_RequestWriteState).writer_done
@@ -494,10 +490,6 @@ end
     write_state === nothing && return nothing
     @atomic :release (write_state::_RequestWriteState).writer_done = true
     return nothing
-end
-
-@inline function _request_write_head_written_or_done(write_state::Union{Nothing,_RequestWriteState})::Bool
-    return _request_write_head_written(write_state) || _request_write_done(write_state)
 end
 
 @inline function _request_write_error(write_state::Union{Nothing,_RequestWriteState})::Union{Nothing,Exception}
@@ -516,22 +508,6 @@ end
     return _is_peer_close_error(err)
 end
 
-function _wait_request_head!(write_state::_RequestWriteState, writer_task::Task, request_deadline::Int64)::Nothing
-    head_ready = () -> _request_write_head_written_or_done(write_state) || istaskdone(writer_task)
-    if request_deadline == 0
-        while !head_ready()
-            IOPoll.timedwait(head_ready, 0.05; pollint=0.001)
-        end
-    else
-        status = IOPoll.timedwait(head_ready, max((request_deadline - Int64(time_ns())) / 1.0e9, 0.0); pollint=0.001)
-        status == :timed_out && throw(IOPoll.DeadlineExceededError())
-    end
-    if _request_write_done(write_state) || istaskdone(writer_task)
-        wait(writer_task)
-    end
-    return nothing
-end
-
 # When to stop waiting for `100 Continue`; a zero `timeout_ns` sends the body at once.
 function _expect_continue_deadline_ns(timeout_ns::Int64, request_deadline::Int64, now_ns::Int64=Int64(time_ns()))::Int64
     timeout_ns == 0 && return now_ns
@@ -540,18 +516,21 @@ function _expect_continue_deadline_ns(timeout_ns::Int64, request_deadline::Int64
     return min(request_deadline, timeout_deadline)
 end
 
+# Waits until the response allows the body (`true`), suppresses it (`false`),
+# or the wait times out (`true`: send the body anyway).
 function _await_expect_continue!(write_state::_RequestWriteState, request::Request, request_deadline::Int64)::Bool
     deadline_ns = _expect_continue_deadline_ns(_request_expect_continue_timeout_ns(request), request_deadline)
+    timer = write_state.continue_timer::IOPoll.TimerState
+    # Arm before reading the state: an answer recorded after the read re-arms
+    # the timer for now, so the wait below ends at once.
+    armed = deadline_ns > Int64(time_ns()) && IOPoll.schedule_timer!(timer, deadline_ns)
     while true
         state = _request_write_continue_state(write_state)
         state == _REQUEST_WRITE_CONTINUE_ALLOWED && return true
         state == _REQUEST_WRITE_CONTINUE_SUPPRESSED && return false
-        remaining_ns = deadline_ns - Int64(time_ns())
-        remaining_ns <= 0 && return true
-        IOPoll.timedwait(() -> begin
-            state_now = _request_write_continue_state(write_state)
-            return state_now == _REQUEST_WRITE_CONTINUE_ALLOWED || state_now == _REQUEST_WRITE_CONTINUE_SUPPRESSED
-        end, remaining_ns / 1.0e9; pollint=0.001)
+        # Unarmed, the deadline has passed or the poller has stopped.
+        (armed && Int64(time_ns()) < deadline_ns) || return true
+        IOPoll.waittimer(timer)
     end
 end
 
@@ -950,25 +929,25 @@ function _write_request_head!(
     return use_chunked, trailer_values
 end
 
-function _write_request_streaming!(
-    request_io::IOBuffer,
+# Writes the request head to `stream`. Returns whether the body is chunked and
+# the trailers to send after it.
+function _send_request_head!(request_io::IOBuffer, stream, request::Request, plan::_ProxyPlan)::Tuple{Bool,Headers}
+    use_chunked, trailer_values = _write_request_head!(request_io, request, plan)
+    _write_request_bytes!(stream, request_io)
+    return use_chunked, trailer_values
+end
+
+# Writes the request body after its head. Returns `false` when the upload
+# stopped before the whole body was sent.
+function _write_request_body!(
     stream,
     request::Request,
-    plan::_ProxyPlan,
+    use_chunked::Bool,
+    trailer_values::Headers,
     write_state::Union{Nothing,_RequestWriteState}=nothing,
     request_deadline::Int64=Int64(0),
 )::Bool
-    if request.content_length >= 0 && request.body isa BytesBody && !headercontains(request.headers, "Transfer-Encoding", "chunked")
-        _write_request_head!(request_io, request, plan)
-        _write_request_bytes!(stream, request_io)
-        _request_write_mark_head_written!(write_state)
-        !_request_write_should_wait_for_continue(write_state) || (_await_expect_continue!(write_state::_RequestWriteState, request, request_deadline) || return false)
-        return _write_exact_bytes_body_transport!(stream, request.body::BytesBody, request.content_length, write_state)
-    end
-    use_chunked, trailer_values = _write_request_head!(request_io, request, plan)
-    _write_request_bytes!(stream, request_io)
-    _request_write_mark_head_written!(write_state)
-    !_request_has_body(request) && return true
+    _request_has_body(request) || return true
     !_request_write_should_wait_for_continue(write_state) || (_await_expect_continue!(write_state::_RequestWriteState, request, request_deadline) || return false)
     if use_chunked
         return _write_chunked_body_transport!(stream, request.body, trailer_values, write_state)
@@ -981,19 +960,26 @@ function _write_request_streaming!(
     return _write_exact_body_transport!(stream, body, request.content_length, write_state)
 end
 
-# Keep task captures concrete so ahead-of-time compilation retains its entry method.
+function _write_request_streaming!(request_io::IOBuffer, stream, request::Request, plan::_ProxyPlan)::Bool
+    use_chunked, trailer_values = _send_request_head!(request_io, stream, request, plan)
+    return _write_request_body!(stream, request, use_chunked, trailer_values)
+end
+
+# Writes the request body on a task of its own, after the caller has sent the
+# head. Keep task captures concrete so ahead-of-time compilation retains its
+# entry method.
 function _start_request_writer!(
-    request_io::IOBuffer,
     stream::S,
     request::Request,
-    plan::_ProxyPlan,
+    use_chunked::Bool,
+    trailer_values::Headers,
     write_state::_RequestWriteState,
     request_deadline::Int64,
     conn::Conn,
 ) where {S}
     return Threads.@spawn begin
         try
-            _write_request_streaming!(request_io, stream, request, plan, write_state, request_deadline)
+            _write_request_body!(stream, request, use_chunked, trailer_values, write_state, request_deadline)
         catch err
             ex = err isa Exception ? err : ProtocolError("request upload failed")
             @atomic :release write_state.err = ex
@@ -2068,17 +2054,22 @@ function _roundtrip_incoming!(
             write_state = has_request_body ? _RequestWriteState(_request_expects_continue(attempt_request)) : nothing
             writer_task = nothing
             if has_request_body
+                # The head goes out from this task, so the response can be read
+                # right after it. The body is written by a task of its own: a
+                # server may answer once it has the head and close before taking
+                # the body, and that answer is read below.
+                use_chunked, trailer_values = try
+                    _send_request_head!(request_io, deadline_stream, attempt_request, plan)
+                catch
+                    @try_ignore begin
+                        body_close!(attempt_request.body)
+                    end
+                    rethrow()
+                end
                 writer_task = _start_request_writer!(
-                    request_io, deadline_stream, attempt_request, plan,
+                    deadline_stream, attempt_request, use_chunked, trailer_values,
                     write_state::_RequestWriteState, request_deadline, conn,
                 )
-                _wait_request_head!(write_state::_RequestWriteState, writer_task::Task, request_deadline)
-                # A server may answer once it has the head and close before taking
-                # the body; that answer is read below.
-                err = _request_write_error(write_state)
-                if err !== nothing && !(_request_write_head_written(write_state) && _request_write_peer_closed(err::Exception))
-                    throw(err::Exception)
-                end
             else
                 try
                     _write_request_streaming!(request_io, deadline_stream, attempt_request, plan)
@@ -2119,15 +2110,9 @@ function _roundtrip_incoming!(
                 _request_write_disallow_close!(write_state::_RequestWriteState)
                 _set_conn_write_deadline!(conn, Int64(time_ns()))
             end
-            if has_request_body && !early_final
-                if request_deadline == 0
-                    wait(writer_task::Task)
-                else
-                    status = IOPoll.timedwait(() -> istaskdone(writer_task::Task), max((request_deadline - Int64(time_ns())) / 1.0e9, 0.0); pollint=0.001)
-                    status == :timed_out && throw(IOPoll.DeadlineExceededError())
-                    wait(writer_task::Task)
-                end
-            end
+            # Without an early final response the writer has finished, and its
+            # task only has to return.
+            has_request_body && !early_final && wait(writer_task::Task)
             if has_request_body && writer_task !== nothing && istaskdone(writer_task::Task)
                 err = _request_write_error(write_state)
                 if err !== nothing
