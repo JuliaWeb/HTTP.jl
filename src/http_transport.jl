@@ -767,46 +767,40 @@ function _wait_for_conn!(
     context::Union{Nothing,RequestContext}=nothing;
     clock_ns::Function=time_ns,
 )
-    if context === nothing
-        return _wait_for_conn_loop!(transport, waiter, deadline_ns, clock_ns)
+    # `cancel!` fails the wait; `_on_cancel!` runs this now if already canceled.
+    on_cancel = context === nothing ? nothing : let ctx = context::RequestContext
+        () -> _cancel_conn_waiter!(transport, waiter, ctx)
     end
-    ctx = context::RequestContext
-    # `cancel!` fails the wait; this runs it now if `ctx` is already canceled.
-    on_cancel = () -> _cancel_conn_waiter!(transport, waiter, ctx)
-    _on_cancel!(ctx, on_cancel)
+    on_cancel === nothing || _on_cancel!(context::RequestContext, on_cancel)
     try
-        return _wait_for_conn_loop!(transport, waiter, deadline_ns, clock_ns)
-    finally
-        _remove_cancel_callback!(ctx, on_cancel)
-    end
-end
-
-function _wait_for_conn_loop!(transport::Transport, waiter::_ConnWaiter, deadline_ns::Int64, clock_ns::Function)
-    while true
-        state = @atomic :acquire waiter.state
-        if state == _CONN_WAITER_CONN
-            return waiter.conn::Conn
-        elseif state == _CONN_WAITER_DIAL
-            return :dial
-        elseif state == _CONN_WAITER_ERROR
-            throw(waiter.err::Exception)
-        elseif state == _CONN_WAITER_CANCELED
-            throw(IOPoll.DeadlineExceededError())
-        end
-        if deadline_ns != 0 && Int64(clock_ns()) >= deadline_ns
-            lock(transport.lock)
-            try
-                if _waiter_waiting(waiter)
-                    _remove_waiter_locked!(transport, waiter.key, waiter)
-                    @atomic :release waiter.state = _CONN_WAITER_CANCELED
-                    throw(IOPoll.DeadlineExceededError())
-                end
-            finally
-                unlock(transport.lock)
+        while true
+            state = @atomic :acquire waiter.state
+            if state == _CONN_WAITER_CONN
+                return waiter.conn::Conn
+            elseif state == _CONN_WAITER_DIAL
+                return :dial
+            elseif state == _CONN_WAITER_ERROR
+                throw(waiter.err::Exception)
+            elseif state == _CONN_WAITER_CANCELED
+                throw(IOPoll.DeadlineExceededError())
             end
-            continue
+            if deadline_ns != 0 && Int64(clock_ns()) >= deadline_ns
+                lock(transport.lock)
+                try
+                    if _waiter_waiting(waiter)
+                        _remove_waiter_locked!(transport, waiter.key, waiter)
+                        @atomic :release waiter.state = _CONN_WAITER_CANCELED
+                        throw(IOPoll.DeadlineExceededError())
+                    end
+                finally
+                    unlock(transport.lock)
+                end
+                continue
+            end
+            _wait_until!(transport.deadline_watch, waiter.signal, deadline_ns)
         end
-        _wait_until!(transport.deadline_watch, waiter.signal, deadline_ns)
+    finally
+        on_cancel === nothing || _remove_cancel_callback!(context::RequestContext, on_cancel)
     end
 end
 
