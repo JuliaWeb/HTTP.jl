@@ -1356,21 +1356,26 @@ function _h2_serve_scripted_response(respond!)
 end
 
 # Runs one request against a scripted origin and returns the error the
-# roundtrip (or the body read) raised, or `nothing` when it succeeded.
-function _h2_scripted_roundtrip_error(address::String, target::String)
-    h2_conn = HT.connect_h2!(address; secure = false)
+# roundtrip (or the body read) raised, or the body bytes when it succeeded.
+function _h2_scripted_roundtrip_result(address::String, target::String; http2_settings::HT.HTTP2Settings = HT.HTTP2Settings())
+    h2_conn = HT.connect_h2!(address; secure = false, http2_settings)
     try
         request = HT.Request("GET", target; host = address, body = HT.EmptyBody(), content_length = 0)
         return try
             response = HT.h2_roundtrip!(h2_conn, request)
             _read_all_h2_body(response.body)
-            nothing
         catch err
             err
         end
     finally
         close(h2_conn)
     end
+end
+
+# Like `_h2_scripted_roundtrip_result`, but `nothing` when the request succeeded.
+function _h2_scripted_roundtrip_error(address::String, target::String; http2_settings::HT.HTTP2Settings = HT.HTTP2Settings())
+    result = _h2_scripted_roundtrip_result(address, target; http2_settings)
+    return result isa Exception ? result : nothing
 end
 
 @testset "HTTP/2 client skips informational responses before the final head (#1360)" begin
@@ -3040,9 +3045,8 @@ end
         @test wu isa HT.WindowUpdateFrame
         @test (wu::HT.WindowUpdateFrame).stream_id == UInt32(0)
         @test (wu::HT.WindowUpdateFrame).window_size_increment == UInt32(2_097_152 - 65_535)
-        # The per-stream receive buffer cap is derived from the window: it grows to
-        # the initial window when that exceeds the default cap.
-        @test conn.max_buffered_bytes == 1_048_576
+        # Every stream gets the advertised window as its receive window.
+        @test conn.recv_window_size == 1_048_576
     finally
         conn === nothing || HTTP.@try_ignore close(conn)
         HTTP.@try_ignore NC.close(listener)
@@ -3085,7 +3089,7 @@ end
         # client's SETTINGS ACK, never a WindowUpdateFrame.
         @test (settings::HT.SettingsFrame).settings == Pair{UInt16, UInt32}[UInt16(0x2) => UInt32(0)]
         @test !(frames[2] isa HT.WindowUpdateFrame)
-        @test conn.max_buffered_bytes == HT._H2_DEFAULT_MAX_BUFFERED_BYTES
+        @test conn.recv_window_size == HT._H2_DEFAULT_WINDOW_SIZE
     finally
         conn === nothing || HTTP.@try_ignore close(conn)
         HTTP.@try_ignore NC.close(listener)
@@ -3125,8 +3129,8 @@ end
         # it exceeds it.
         @test (settings::HT.SettingsFrame).settings ==
             Pair{UInt16, UInt32}[UInt16(0x2) => UInt32(0), UInt16(0x4) => UInt32(16_384)]
-        # A window below the default cap keeps the default per-stream buffer cap.
-        @test conn.max_buffered_bytes == HT._H2_DEFAULT_MAX_BUFFERED_BYTES
+        # A window below the default is the streams' receive window too.
+        @test conn.recv_window_size == 16_384
     finally
         conn === nothing || HTTP.@try_ignore close(conn)
         HTTP.@try_ignore NC.close(listener)
@@ -3211,7 +3215,7 @@ function _build_bare_h2_connection()
         typemax(UInt32),
         true,
         HT._H2_DEFAULT_MAX_HEADER_BLOCK_BYTES,
-        HT._H2_DEFAULT_MAX_BUFFERED_BYTES,
+        HT._H2_DEFAULT_WINDOW_SIZE,
         UInt32(0),
         nothing,
         UInt8[],
@@ -4063,25 +4067,56 @@ end
 @testset "HTTP/2 client treats flow-control violations by the server as errors" begin
     status_block(enc) = HT.encode_header_block(enc, HT.HeaderField[HT.HeaderField(":status", "200", false)])
     # DATA past the stream's receive window: the stream fails (and is reset)
-    # instead of the read loop blocking until the body is read.
+    # instead of the read loop buffering what the client never allowed. The
+    # client advertises a 1000-byte stream window, and the first DATA frame
+    # already overruns it, so no credit can have gone back before it arrives.
+    # The whole payload counts, padding and its length octet included (RFC 9113
+    # §6.9.1): 995 + 5 + 1 is one byte too many, and 994 + 5 + 1 fits.
+    window = HT.HTTP2Settings(initial_window_size = 1_000)
+    for (nbytes, padding) in ((1_001, 0), (995, 5))
+        listener, address, server_task = _h2_serve_scripted_response() do conn, stream_id, enc
+            _write_frame_to_conn!(conn, HT.HeadersFrame(stream_id, false, true, status_block(enc)))
+            # The client may close as soon as it sees the overrun, so these writes can fail.
+            HTTP.@try_ignore begin
+                if padding == 0
+                    _write_frame_to_conn!(conn, HT.DataFrame(stream_id, false, fill(UInt8('z'), nbytes)))
+                else
+                    _write_padded_data_frame_to_conn!(conn, stream_id, fill(UInt8('z'), nbytes); padding)
+                end
+                _write_frame_to_conn!(conn, HT.DataFrame(stream_id, true, UInt8[]))
+            end
+            _drain_h2_conn_until_eof!(conn)
+        end
+        try
+            err = _h2_scripted_roundtrip_error(address, "/"; http2_settings = window)
+            @test err isa HT.ProtocolError
+            @test occursin("flow-control window", sprint(showerror, err))
+            _wait_task_h2!(server_task)
+        finally
+            HTTP.@try_ignore NC.close(listener)
+        end
+    end
     listener, address, server_task = _h2_serve_scripted_response() do conn, stream_id, enc
         _write_frame_to_conn!(conn, HT.HeadersFrame(stream_id, false, true, status_block(enc)))
-        io = IOBuffer()
-        for _ in 1:19
-            HT.write_frame!(io, HT.DataFrame(stream_id, false, fill(UInt8('z'), 16_000)))
-        end
-        HT.write_frame!(io, HT.DataFrame(stream_id, true, UInt8[]))
-        # The client may close as soon as it sees the overrun, so this write can fail.
-        HTTP.@try_ignore _write_all_h2_tcp!(conn, take!(io))
+        _write_padded_data_frame_to_conn!(conn, stream_id, fill(UInt8('z'), 994); padding = 5)
+        _write_frame_to_conn!(conn, HT.DataFrame(stream_id, true, UInt8[]))
         _drain_h2_conn_until_eof!(conn)
     end
     try
-        err = _h2_scripted_roundtrip_error(address, "/")
-        @test err isa HT.ProtocolError
-        @test occursin("flow-control window", sprint(showerror, err))
+        @test _h2_scripted_roundtrip_result(address, "/"; http2_settings = window) == fill(UInt8('z'), 994)
         _wait_task_h2!(server_task)
     finally
         HTTP.@try_ignore NC.close(listener)
+    end
+    # A server that waits for credit fits the same small window, however the
+    # reads and its DATA frames interleave.
+    payload = rand(MersenneTwister(0x1000), UInt8, 100_000)
+    server = HT.serve!(request -> HT.Response(200, payload), "127.0.0.1", 0; listenany = true)
+    try
+        @test _h2_scripted_roundtrip_result(HT.server_addr(server), "/"; http2_settings = window) == payload
+    finally
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
     end
 
     # A WINDOW_UPDATE that takes a window above 2^31-1, for the connection or
