@@ -777,6 +777,62 @@ end
     end
 end
 
+@testset "HTTP client transport closes the body when the request head cannot be written" begin
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    address = ND.join_host_port("127.0.0.1", Int(laddr.port))
+    transport = HT.Transport(; proxy = HT.ProxyConfig())
+    reads = Ref(0)
+    closes = Ref(0)
+    body = HT.CallbackBody(dst -> (reads[] += 1; 0), () -> (closes[] += 1))
+    headers = HT.Headers()
+    HT.appendheader(headers, "Bad Name" => "x")
+    request = HT.Request("POST", "/upload"; host = address, headers = headers, body = body, content_length = 1)
+    try
+        @test_throws HT.ProtocolError HT.roundtrip!(transport, address, request)
+        @test reads[] == 0
+        @test closes[] == 1
+    finally
+        close(transport)
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
+@testset "HTTP client transport stops a 100-continue upload when the final response comes first" begin
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    address = ND.join_host_port("127.0.0.1", Int(laddr.port))
+    server_task = errormonitor(Threads.@spawn begin
+        conn = NC.accept(listener)
+        try
+            request = HT.read_request(HT._ConnReader(conn))
+            @test HT.header(request.headers, "Expect") == "100-continue"
+            _write_all_tcp!(conn, collect(codeunits("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")))
+        finally
+            HTTP.@try_ignore NC.close(conn)
+        end
+        return nothing
+    end)
+    transport = HT.Transport(; proxy = HT.ProxyConfig())
+    reads = Ref(0)
+    body_closed = Base.Event()
+    body = HT.CallbackBody(dst -> (reads[] += 1; 0), () -> notify(body_closed))
+    headers = HT.Headers()
+    HT.setheader(headers, "Expect", "100-continue")
+    request = HT.Request("POST", "/upload"; host = address, headers = headers, body = body, content_length = 5)
+    try
+        response = HT.roundtrip!(transport, address, request)
+        @test response.status == 401
+        # The upload task wakes on the final response and ends without the body.
+        wait(body_closed)
+        @test reads[] == 0
+        _wait_task!(server_task)
+    finally
+        close(transport)
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
 @testset "HTTP client transport returns early final responses before upload completes" begin
     listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
     laddr = NC.addr(listener)::NC.SocketAddrV4
