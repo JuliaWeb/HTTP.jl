@@ -2480,20 +2480,36 @@ end
     end
     @test_throws Reseau.IOPoll.DeadlineExceededError HT._reserve_h2_send_window!(send_state, UInt32(1), 1, Int64(1))
 
-    waited = Int64[]
+    # A clock still before the deadline makes the writer wait; the deadline watch
+    # alone wakes it, since nothing else notifies the condition.
     lock(send_state.state_lock)
     try
-        HT._wait_h2_send_window_locked!(
-            send_state,
-            Int64(10);
-            clock_ns = () -> Int64(4),
-            wait_ns = ns -> push!(waited, ns),
-        )
+        HT._wait_h2_send_window_locked!(send_state, Int64(10); clock_ns = () -> Int64(4))
         @test send_state.conn_send_window == 0
     finally
         unlock(send_state.state_lock)
     end
-    @test waited == Int64[6]
+    @test isempty(send_state.deadline_watch.conds)
+
+    # A writer with a deadline far away waits on the condition and wakes for credit.
+    parked() = lock(() -> !isempty(send_state.window_condition.waitq), send_state.state_lock)
+    task = errormonitor(Threads.@spawn HT._reserve_h2_send_window!(send_state, UInt32(1), 100, typemax(Int64)))
+    while !istaskdone(task) && !parked()
+        yield()
+    end
+    @test lock(() -> send_state.deadline_watch.deadlines == [typemax(Int64)], send_state.deadline_watch.lock)
+    lock(send_state.state_lock)
+    try
+        send_state.conn_send_window = Int64(30)
+        notify(send_state.window_condition; all = true)
+    finally
+        unlock(send_state.state_lock)
+    end
+    @test fetch(task) == 30
+    @test isempty(send_state.deadline_watch.conds)
+    # Closing the connection's send state ends the watch with it.
+    HT._fail_h2_send_window_state!(send_state)
+    @test lock(() -> send_state.deadline_watch.closed, send_state.deadline_watch.lock)
 end
 
 @testset "HTTP/2 server writes ignore a write deadline left on the connection" begin

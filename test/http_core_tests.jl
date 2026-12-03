@@ -794,3 +794,32 @@ end
         @test endswith(String(take!(wire)), "\r\n\r\n")
     end
 end
+
+@testset "deadline watch wakes waits whose deadline passed" begin
+    watch = HT._DeadlineWatch()
+    near = Threads.Condition()
+    far = Threads.Condition()
+    far_task = errormonitor(Threads.@spawn lock(() -> HT._wait_until!(watch, far, typemax(Int64)), far))
+    while !istaskdone(far_task) && lock(() -> isempty(watch.conds), watch.lock)
+        yield()
+    end
+    # An absolute deadline that has passed: the watcher wakes this wait, keeps
+    # the far one, and re-arms for it.
+    lock(() -> HT._wait_until!(watch, near, Int64(1)), near)
+    lock(watch.lock)
+    try
+        @test watch.deadlines == [typemax(Int64)]
+        @test watch.armed_ns == typemax(Int64)
+        @test watch.timer !== nothing
+    finally
+        unlock(watch.lock)
+    end
+    # Events too.
+    HT._wait_until!(watch, Threads.Event(), Int64(1))
+    # Closing the watch wakes the far wait and ends the watcher; later waits
+    # are not registered.
+    HT._close_deadline_watch!(watch)
+    fetch(far_task)
+    @test isempty(watch.conds)
+    @test !HT._watch_deadline!(watch, near, Int64(1))
+end

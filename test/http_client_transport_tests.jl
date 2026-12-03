@@ -141,29 +141,38 @@ end
     end
 end
 
-@testset "HTTP transport waiter uses deterministic wake state" begin
+@testset "HTTP transport waiter wakes on its signal or at its deadline" begin
     transport = HT.Transport()
-    waiter = HT._ConnWaiter("http://waiter.test")
-    wait_calls = Ref(0)
-    wait_for = (predicate, _timeout_seconds; kwargs...) -> begin
-        wait_calls[] += 1
-        @atomic :release waiter.state = HT._CONN_WAITER_DIAL
-        @test predicate()
-        return :ok
-    end
     try
-        result = HT._wait_for_conn!(
-            transport,
-            waiter,
-            Int64(10);
-            clock_ns = () -> Int64(0),
-            wait_for = wait_for,
-        )
-        @test result === :dial
-        @test wait_calls[] == 1
+        # A waiter with a deadline far away waits on its signal, registered with
+        # the transport's deadline watch, and wakes when it is promoted.
+        waiter = HT._ConnWaiter("http://waiter.test")
+        lock(() -> HT._enqueue_waiter_locked!(transport, waiter), transport.lock)
+        task = errormonitor(Threads.@spawn HT._wait_for_conn!(transport, waiter, typemax(Int64)))
+        while !istaskdone(task) && lock(() -> isempty(transport.deadline_watch.conds), transport.deadline_watch.lock)
+            yield()
+        end
+        lock(() -> HT._remove_waiter_locked!(transport, waiter.key, waiter), transport.lock)
+        @atomic :release waiter.state = HT._CONN_WAITER_DIAL
+        HT._notify_waiter!(waiter)
+        @test fetch(task) === :dial
+        @test isempty(transport.deadline_watch.conds)
+
+        # The deadline watch alone wakes a waiter whose deadline passes: the clock
+        # reads before the deadline first, then after it.
+        waiter = HT._ConnWaiter("http://waiter.test")
+        lock(() -> HT._enqueue_waiter_locked!(transport, waiter), transport.lock)
+        clock_reads = Ref(0)
+        clock_ns = () -> (clock_reads[] += 1) == 1 ? Int64(0) : Int64(20)
+        @test_throws Reseau.IOPoll.DeadlineExceededError HT._wait_for_conn!(transport, waiter, Int64(10); clock_ns = clock_ns)
+        @test clock_reads[] == 2
+        @test (@atomic waiter.state) == HT._CONN_WAITER_CANCELED
+        @test !haskey(transport.waiters, waiter.key)
+        @test isempty(transport.deadline_watch.conds)
     finally
         close(transport)
     end
+    @test lock(() -> transport.deadline_watch.closed, transport.deadline_watch.lock)
 end
 
 @testset "HTTP client transport handles duplicate concurrent requests" begin

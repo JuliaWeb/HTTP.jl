@@ -815,8 +815,17 @@ end
         request_timeout_ns, timeout_config = HT._resolve_request_timeout_settings(0, 0, 0, 60)
         HT._apply_request_timeout_settings!(HT.get_request_context(request), request_timeout_ns, timeout_config)
         response = HT.h2_roundtrip!(h2_conn, request)
+        # The reader waits on the stream's condition, with its read deadline
+        # registered, and the DATA frame wakes it.
+        body = response.body::HT.H2Body
+        reader = errormonitor(Threads.@spawn String(_read_all_h2_body(body)))
+        while !istaskdone(reader) && lock(() -> isempty(body.state.condition.waitq), body.state.lock)
+            yield()
+        end
+        @test lock(() -> length(h2_conn.deadline_watch.conds), h2_conn.deadline_watch.lock) == 1
         put!(release_body, nothing)
-        @test String(_read_all_h2_body(response.body)) == "ok"
+        @test fetch(reader) == "ok"
+        @test isempty(h2_conn.deadline_watch.conds)
         _wait_task_h2!(server_task)
     finally
         isready(release_body) || HTTP.@try_ignore put!(release_body, nothing)
@@ -824,6 +833,7 @@ end
         close(h2_conn)
         HTTP.@try_ignore NC.close(listener)
     end
+    @test lock(() -> h2_conn.deadline_watch.closed, h2_conn.deadline_watch.lock)
 end
 
 @testset "HTTP/2 client write_idle_timeout bounds flow-control stalls" begin
@@ -3206,6 +3216,7 @@ function _build_bare_h2_connection()
         false,
         UInt8[],
         Vector{UInt8}(undef, 26),
+        HT._DeadlineWatch(),
     )
     cleanup = () -> begin
         close(client_tcp)
@@ -3215,56 +3226,93 @@ function _build_bare_h2_connection()
     return conn, cleanup
 end
 
-@testset "HTTP/2 client send-window waiter lifecycle" begin
+@testset "HTTP/2 client send-window waits end on credit, send close, or the deadline" begin
     conn, cleanup = _build_bare_h2_connection()
-    stream_id = UInt32(1)
-    wait_calls = Ref(0)
     try
+        stream_id = (HT._try_register_stream_locked!(conn)::HT.H2StreamState).stream_id
         lock(conn.state_lock)
         try
             conn.stream_send_window[stream_id] = 0
             conn.conn_send_window = 0
-            @test !HT._h2_send_window_ready_locked(conn, stream_id)
-
-            @atomic :release conn.closed = true
-            @test HT._h2_send_window_ready_locked(conn, stream_id)
-            @atomic :release conn.closed = false
-
-            conn.conn_error = HT.ProtocolError("test connection error")
-            @test HT._h2_send_window_ready_locked(conn, stream_id)
-            conn.conn_error = nothing
-
-            push!(conn.send_closed_streams, stream_id)
-            @test HT._h2_send_window_ready_locked(conn, stream_id)
-            delete!(conn.send_closed_streams, stream_id)
-
-            delete!(conn.stream_send_window, stream_id)
-            @test HT._h2_send_window_ready_locked(conn, stream_id)
-
-            conn.stream_send_window[stream_id] = 1
-            conn.conn_send_window = 1
-            @test HT._h2_send_window_ready_locked(conn, stream_id)
-
-            conn.stream_send_window[stream_id] = 0
-            conn.conn_send_window = 0
-            wait_for = (predicate, _timeout_seconds; kwargs...) -> begin
-                wait_calls[] += 1
-                @test !predicate()
-                return :timed_out
-            end
-            @test_throws Reseau.IOPoll.DeadlineExceededError HT._wait_h2_send_window_locked!(
-                conn,
-                stream_id,
-                Int64(10);
-                clock_ns = () -> Int64(0),
-                wait_for = wait_for,
-            )
+        finally
+            unlock(conn.state_lock)
+        end
+        # A deadline that has passed fails the reservation without waiting.
+        @test_throws Reseau.IOPoll.DeadlineExceededError HT._reserve_send_window!(conn, stream_id, 1, Int64(10))
+        # A clock still before that deadline makes the writer wait; the deadline
+        # watch alone wakes it, since nothing else notifies the condition.
+        lock(conn.state_lock)
+        try
+            HT._wait_h2_send_window_locked!(conn, Int64(10); clock_ns = () -> Int64(0))
             @test conn.stream_send_window[stream_id] == 0
         finally
             unlock(conn.state_lock)
         end
-        @test wait_calls[] == 1
+        @test isempty(conn.deadline_watch.conds)
+
+        # A writer with a deadline far away waits on the condition, registered
+        # with the watch, and wakes for credit and for a closed send side.
+        parked() = lock(() -> !isempty(conn.window_condition.waitq), conn.state_lock)
+        function reserve_in_task()
+            task = errormonitor(Threads.@spawn HT._reserve_send_window!(conn, stream_id, 100, typemax(Int64)))
+            while !istaskdone(task) && !parked()
+                yield()
+            end
+            return task
+        end
+        task = reserve_in_task()
+        @test lock(() -> conn.deadline_watch.deadlines == [typemax(Int64)], conn.deadline_watch.lock)
+        lock(conn.state_lock)
+        try
+            conn.stream_send_window[stream_id] = 40
+            conn.conn_send_window = 70
+            notify(conn.window_condition; all = true)
+        finally
+            unlock(conn.state_lock)
+        end
+        @test fetch(task) == 40
+        @test isempty(conn.deadline_watch.conds)
+
+        task = reserve_in_task()
+        HT._mark_h2_send_closed!(conn, stream_id)
+        @test fetch(task) == 0
+        @test isempty(conn.deadline_watch.conds)
     finally
+        HT._close_deadline_watch!(conn.deadline_watch)
+        cleanup()
+    end
+end
+
+@testset "HTTP/2 client header waits with a deadline wake on the response or the deadline" begin
+    conn, cleanup = _build_bare_h2_connection()
+    try
+        state = HT._try_register_stream_locked!(conn)::HT.H2StreamState
+        # The clock reads before the deadline first, so the wait starts, and only
+        # the deadline watch can end it; then it reads after the deadline.
+        clock_reads = Ref(0)
+        clock_ns = () -> (clock_reads[] += 1) == 1 ? Int64(0) : Int64(20)
+        @test_throws Reseau.IOPoll.DeadlineExceededError HT._wait_stream_headers!(conn, state, Int64(10); clock_ns = clock_ns)
+        @test clock_reads[] == 2
+        @test isempty(conn.deadline_watch.conds)
+
+        # With a deadline far away the wait parks on the stream's condition, as
+        # one without a deadline does, and the response headers wake it.
+        task = errormonitor(Threads.@spawn HT._wait_stream_headers!(conn, state, typemax(Int64)))
+        while !istaskdone(task) && lock(() -> isempty(state.condition.waitq), state.lock)
+            yield()
+        end
+        @test lock(() -> conn.deadline_watch.deadlines == [typemax(Int64)], conn.deadline_watch.lock)
+        lock(state.lock)
+        try
+            state.headers_complete = true
+            notify(state.condition)
+        finally
+            unlock(state.lock)
+        end
+        fetch(task)
+        @test isempty(conn.deadline_watch.conds)
+    finally
+        HT._close_deadline_watch!(conn.deadline_watch)
         cleanup()
     end
 end
