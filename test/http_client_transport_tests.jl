@@ -833,6 +833,33 @@ end
     end
 end
 
+@testset "HTTP client sends a 100-continue body once the wait times out" begin
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    address = ND.join_host_port("127.0.0.1", Int(laddr.port))
+    # The server never sends `100 Continue`; it reads the body and answers.
+    server_task = errormonitor(Threads.@spawn begin
+        conn = NC.accept(listener)
+        try
+            request = HT.read_request(HT._ConnReader(conn))
+            @test String(_read_all_transport_body_bytes(request.body)) == "hello"
+            _write_response_to_conn!(conn, request; body_text = "done", close_conn = true)
+        finally
+            HTTP.@try_ignore NC.close(conn)
+        end
+        return nothing
+    end)
+    try
+        response = HT.post("http://$(address)/upload", ["Expect" => "100-continue"], "hello";
+            expect_continue_timeout = 0.05, protocol = :h1, proxy = HT.ProxyConfig(), retry = false)
+        @test response.status == 200
+        @test String(response.body) == "done"
+        _wait_task!(server_task)
+    finally
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
 @testset "HTTP client transport returns early final responses before upload completes" begin
     listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
     laddr = NC.addr(listener)::NC.SocketAddrV4
