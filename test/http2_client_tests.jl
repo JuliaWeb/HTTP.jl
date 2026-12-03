@@ -818,11 +818,13 @@ end
         # The reader waits on the stream's condition, with its read deadline
         # registered, and the DATA frame wakes it.
         body = response.body::HT.H2Body
+        watch = h2_conn.deadline_watch
         reader = errormonitor(Threads.@spawn String(_read_all_h2_body(body)))
-        while !istaskdone(reader) && lock(() -> isempty(body.state.condition.waitq), body.state.lock)
+        while !istaskdone(reader) && lock(() -> isempty(watch.conds), watch.lock)
             yield()
         end
-        @test lock(() -> length(h2_conn.deadline_watch.conds), h2_conn.deadline_watch.lock) == 1
+        # The reader registers while it holds the stream lock and releases it by parking.
+        @test lock(() -> !isempty(body.state.condition.waitq), body.state.lock)
         put!(release_body, nothing)
         @test fetch(reader) == "ok"
         @test isempty(h2_conn.deadline_watch.conds)
@@ -3252,16 +3254,18 @@ end
 
         # A writer with a deadline far away waits on the condition, registered
         # with the watch, and wakes for credit and for a closed send side.
-        parked() = lock(() -> !isempty(conn.window_condition.waitq), conn.state_lock)
+        registered() = lock(() -> !isempty(conn.deadline_watch.conds), conn.deadline_watch.lock)
         function reserve_in_task()
             task = errormonitor(Threads.@spawn HT._reserve_send_window!(conn, stream_id, 100, typemax(Int64)))
-            while !istaskdone(task) && !parked()
+            while !istaskdone(task) && !registered()
                 yield()
             end
             return task
         end
         task = reserve_in_task()
         @test lock(() -> conn.deadline_watch.deadlines == [typemax(Int64)], conn.deadline_watch.lock)
+        # The writer registers while it holds `state_lock` and releases it by parking.
+        @test lock(() -> !isempty(conn.window_condition.waitq), conn.state_lock)
         lock(conn.state_lock)
         try
             conn.stream_send_window[stream_id] = 40
@@ -3298,10 +3302,12 @@ end
         # With a deadline far away the wait parks on the stream's condition, as
         # one without a deadline does, and the response headers wake it.
         task = errormonitor(Threads.@spawn HT._wait_stream_headers!(conn, state, typemax(Int64)))
-        while !istaskdone(task) && lock(() -> isempty(state.condition.waitq), state.lock)
+        while !istaskdone(task) && lock(() -> isempty(conn.deadline_watch.conds), conn.deadline_watch.lock)
             yield()
         end
         @test lock(() -> conn.deadline_watch.deadlines == [typemax(Int64)], conn.deadline_watch.lock)
+        # The waiter registers while it holds the stream lock and releases it by parking.
+        @test lock(() -> !isempty(state.condition.waitq), state.lock)
         lock(state.lock)
         try
             state.headers_complete = true

@@ -2492,12 +2492,14 @@ end
     @test isempty(send_state.deadline_watch.conds)
 
     # A writer with a deadline far away waits on the condition and wakes for credit.
-    parked() = lock(() -> !isempty(send_state.window_condition.waitq), send_state.state_lock)
+    watch = send_state.deadline_watch
     task = errormonitor(Threads.@spawn HT._reserve_h2_send_window!(send_state, UInt32(1), 100, typemax(Int64)))
-    while !istaskdone(task) && !parked()
+    while !istaskdone(task) && lock(() -> isempty(watch.conds), watch.lock)
         yield()
     end
-    @test lock(() -> send_state.deadline_watch.deadlines == [typemax(Int64)], send_state.deadline_watch.lock)
+    @test lock(() -> watch.deadlines == [typemax(Int64)], watch.lock)
+    # The writer registers while it holds `state_lock` and releases it by parking.
+    @test lock(() -> !isempty(send_state.window_condition.waitq), send_state.state_lock)
     lock(send_state.state_lock)
     try
         send_state.conn_send_window = Int64(30)
