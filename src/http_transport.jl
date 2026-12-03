@@ -751,12 +751,37 @@ function _deliver_waiter_error_locked!(waiter::_ConnWaiter, err::Exception)::Boo
     return true
 end
 
+"""
+    _wait_for_conn!(transport, waiter, deadline_ns, context=nothing; clock_ns=time_ns)
+
+Wait until `waiter` is handed a pooled connection (returned) or a slot to dial
+one (returns `:dial`), or fails. It throws `IOPoll.DeadlineExceededError` once
+`deadline_ns` (absolute `time_ns()`, `0` for none) passes, and the
+`CanceledError` of `context` once `cancel!` is called on it. A waiter
+handed a connection or a slot before either keeps it.
+"""
 function _wait_for_conn!(
     transport::Transport,
     waiter::_ConnWaiter,
-    deadline_ns::Int64;
+    deadline_ns::Int64,
+    context::Union{Nothing,RequestContext}=nothing;
     clock_ns::Function=time_ns,
 )
+    if context === nothing
+        return _wait_for_conn_loop!(transport, waiter, deadline_ns, clock_ns)
+    end
+    ctx = context::RequestContext
+    # `cancel!` fails the wait; this runs it now if `ctx` is already canceled.
+    on_cancel = () -> _cancel_conn_waiter!(transport, waiter, ctx)
+    _on_cancel!(ctx, on_cancel)
+    try
+        return _wait_for_conn_loop!(transport, waiter, deadline_ns, clock_ns)
+    finally
+        _remove_cancel_callback!(ctx, on_cancel)
+    end
+end
+
+function _wait_for_conn_loop!(transport::Transport, waiter::_ConnWaiter, deadline_ns::Int64, clock_ns::Function)
     while true
         state = @atomic :acquire waiter.state
         if state == _CONN_WAITER_CONN
@@ -783,6 +808,22 @@ function _wait_for_conn!(
         end
         _wait_until!(transport.deadline_watch, waiter.signal, deadline_ns)
     end
+end
+
+# Fails `waiter` with the `CanceledError` of `ctx` and wakes it, unless it was
+# already handed a connection, a dial slot, or an error. Runs as a `cancel!`
+# callback: `transport.lock` is never held across I/O.
+function _cancel_conn_waiter!(transport::Transport, waiter::_ConnWaiter, ctx::RequestContext)::Nothing
+    failed = false
+    lock(transport.lock)
+    try
+        failed = _deliver_waiter_error_locked!(waiter, _canceled_error(ctx))
+        failed && _remove_waiter_locked!(transport, waiter.key, waiter)
+    finally
+        unlock(transport.lock)
+    end
+    failed && _notify_waiter!(waiter)
+    return nothing
 end
 
 function _prepare_conn_for_reuse!(conn::Conn)
@@ -1222,6 +1263,7 @@ function _acquire_conn!(
     tls_handshake_timeout_ns::Int64=Int64(0),
     ;
     force_fresh::Bool=false,
+    context::Union{Nothing,RequestContext}=nothing,
 )::Conn
     _transport_closed(transport) && throw(ProtocolError("transport is closed"))
     waiter = nothing
@@ -1291,7 +1333,7 @@ function _acquire_conn!(
                 tls_handshake_timeout_ns,
             )
         end
-        result = _wait_for_conn!(transport, waiter::_ConnWaiter, acquire_deadline_ns)
+        result = _wait_for_conn!(transport, waiter::_ConnWaiter, acquire_deadline_ns, context)
         if result === :dial
             return _dial_reserved_conn!(
                 transport,
@@ -2026,6 +2068,7 @@ function _roundtrip_incoming!(
             connect_deadline_ns,
             tls_handshake_timeout_ns;
             force_fresh = attempt > transport.max_idle_per_host,
+            context = request_ctx,
         )
         was_reused = conn.reused
         cancel_cb = let conn = conn
