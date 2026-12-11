@@ -269,3 +269,166 @@ end # parent testset
         HTTP.@try_ignore wait(accept_task)
     end
 end
+
+# Scripted h2 server whose first connection answers its first request and then
+# loses the second: `:close` closes the connection once it has read the request,
+# as a server closing an idle connection does, and `:goaway` rejects the stream
+# with GOAWAY. Every other request is answered.
+function _rsr_serve_reused!(listener; scenario::Symbol)
+    attempts = Threads.Atomic{Int}(0)
+    conns = Threads.Atomic{Int}(0)
+    accept_task = errormonitor(Threads.@spawn begin
+        while true
+            conn = try
+                NC.accept(listener)
+            catch
+                break   # listener closed: end of test
+            end
+            first_conn = Threads.atomic_add!(conns, 1) == 0
+            errormonitor(Threads.@spawn begin
+                try
+                    _rsr_read_preface!(conn)
+                    _rsr_write_frame!(conn, HT.SettingsFrame(false, Pair{UInt16, UInt32}[]))
+                    reader = HT._ConnReader(conn)
+                    encoder = HT.Encoder()
+                    answered = UInt32(0)
+                    while true
+                        hf = _rsr_next_headers!(reader)
+                        Threads.atomic_add!(attempts, 1)
+                        if first_conn && answered != 0
+                            if scenario === :close
+                                NC.close(conn)
+                            elseif scenario === :goaway
+                                _rsr_write_frame!(conn, HT.GoAwayFrame(answered, _RSR_NO_ERROR, UInt8[]))
+                                while true
+                                    HT.read_frame!(reader)
+                                end
+                            else
+                                error("unknown scenario $scenario")
+                            end
+                            return
+                        end
+                        # A response before END_STREAM can make the client send
+                        # RST_STREAM(NO_ERROR) to stop the upload. Finish reading
+                        # the request so this connection stays open for reuse.
+                        if !hf.end_stream
+                            while true
+                                frame = HT.read_frame!(reader)
+                                frame isa HT.DataFrame && frame.stream_id == hf.stream_id && frame.end_stream && break
+                            end
+                        end
+                        encoded = HT.encode_header_block(encoder, HT.HeaderField[HT.HeaderField(":status", "200", false)])
+                        _rsr_write_frame!(conn, HT.HeadersFrame(hf.stream_id, true, true, encoded))
+                        answered = hf.stream_id
+                    end
+                catch
+                    # client tore the connection down, or the test ended
+                finally
+                    HTTP.@try_ignore NC.close(conn)
+                end
+            end)
+        end
+    end)
+    return attempts, conns, accept_task
+end
+
+function _rsr_reused_request(client, url; method::String = "GET", body::String = "")
+    return try
+        HT.request(method, url, Pair{String, String}[], body;
+                   client, protocol = :h2, retry = false, connect_timeout = 5, request_timeout = 15)
+    catch err
+        err
+    end
+end
+
+# GOAWAY rules out processing the rejected stream. A connection loss does
+# not, so a POST must fail even when its body is replayable.
+@testset "HTTP/2 client resends requests a reused connection lost" begin
+    for (scenario, method, resent) in (
+        (:goaway, "GET", true),
+        (:goaway, "POST", true),    # GOAWAY says the stream was not processed
+        (:close, "GET", true),
+        (:close, "POST", false),    # the server may have processed it
+    )
+        listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+        laddr = NC.addr(listener)::NC.SocketAddrV4
+        url = "http://" * ND.join_host_port("127.0.0.1", Int(laddr.port)) * "/"
+        attempts, conns, accept_task = _rsr_serve_reused!(listener; scenario)
+        client = HT.Client()
+        try
+            body = method == "POST" ? "ping" : ""
+            first = _rsr_reused_request(client, url; method, body)
+            @test first isa HT.Response
+            result = _rsr_reused_request(client, url; method, body)
+            if resent
+                @test result isa HT.Response
+                result isa HT.Response && @test (result::HT.Response).status == 200
+                @test attempts[] == 3
+                @test conns[] == 2
+            else
+                @test result isa HT.ProtocolError
+                @test attempts[] == 2
+                @test conns[] == 1
+            end
+        finally
+            close(client)
+            HTTP.@try_ignore NC.close(listener)
+            HTTP.@try_ignore wait(accept_task)
+        end
+    end
+    # A connection dialed for the request gives no such second chance.
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    url = "http://" * ND.join_host_port("127.0.0.1", Int(laddr.port)) * "/"
+    attempts, conns, accept_task = _rsr_serve!(listener; scenario = :goaway)
+    client = HT.Client()
+    try
+        @test _rsr_reused_request(client, url) isa HT.H2GoAwayError
+        @test attempts[] == 1
+    finally
+        close(client)
+        HTTP.@try_ignore NC.close(listener)
+        HTTP.@try_ignore wait(accept_task)
+    end
+end
+
+# A request that a timed out request on the same connection retires
+# (`_retire_h2_if_unanswered!`) after it claimed a stream slot there, but before
+# its stream opened, never reached the server: it goes to a new connection.
+@testset "HTTP/2 client moves a request off a connection retired before its stream opened" begin
+    server = HT.serve!(request -> HT.Response(200, "ok"), "127.0.0.1", 0; listenany = true)
+    client = HT.Client()
+    url = "http://" * HT.server_addr(server) * "/"
+    try
+        @test HT.request("GET", url; client, protocol = :h2, retry = false).status == 200
+        conn = only(only(values(client.h2_conns)))
+        # Holding the write lock stops the request between its slot claim and
+        # its stream registration.
+        lock(conn.write_lock)
+        task = try
+            task = errormonitor(Threads.@spawn try
+                HT.request("GET", url; client, protocol = :h2, retry = false)
+            catch err
+                err
+            end)
+            while lock(() -> conn.pending_stream_count == 0, conn.state_lock) && !istaskdone(task)
+                yield()
+            end
+            @test lock(() -> conn.pending_stream_count == 1, conn.state_lock)
+            HT._retire_h2_if_unanswered!(conn, lock(() -> conn.next_stream_id, conn.state_lock))
+            task
+        finally
+            unlock(conn.write_lock)
+        end
+        result = fetch(task)
+        @test result isa HT.Response
+        result isa HT.Response && @test (result::HT.Response).status == 200
+        @test @atomic conn.closed
+        replaced = only(only(values(client.h2_conns))) !== conn
+        @test replaced
+    finally
+        close(client)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+end

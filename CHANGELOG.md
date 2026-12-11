@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- When a reused HTTP/2 connection fails, the client tries a fresh connection
+  once even with `retry = false` if the stream never opened or the server
+  rejected it with `GOAWAY`. If the connection drops before a response and the
+  server may have processed the request, only idempotent methods qualify.
+  Once a stream opens, resending requires a replayable body. ([#1590])
 - A `HEAD` response whose handler returns an empty body no longer claims
   `Content-Length: 0`. The handler's own `Content-Length` header is kept, and
   without one the response has no `Content-Length` (RFC 9110 §8.6). A handler
@@ -1962,6 +1967,7 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1582]: https://github.com/JuliaWeb/HTTP.jl/issues/1582
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
 [#1588]: https://github.com/JuliaWeb/HTTP.jl/issues/1588
+[#1590]: https://github.com/JuliaWeb/HTTP.jl/issues/1590
 [#1589]: https://github.com/JuliaWeb/HTTP.jl/issues/1589
 [#1591]: https://github.com/JuliaWeb/HTTP.jl/issues/1591
 [#1593]: https://github.com/JuliaWeb/HTTP.jl/issues/1593
