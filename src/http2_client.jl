@@ -2062,10 +2062,8 @@ function _h2_roundtrip_incoming!(
     pooled::Bool=false,
 )::_IncomingResponse
     request_ctx = get_request_context(request)
-    if canceled(request_ctx)
-        throw(_canceled_error(request_ctx))
-    end
     headers = try
+        canceled(request_ctx) && throw(_canceled_error(request_ctx))
         _request_headers_for_h2(conn.address, request, conn.secure)
     catch
         pending_slot_claimed && _release_h2_pending_slot!(conn)

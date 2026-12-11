@@ -633,13 +633,12 @@ function _acquire_h2_conn!(
 end
 
 """
-    _h2_pooled_roundtrip_incoming!(client, plan, address, secure, request, server_name, auto_protocol)
+    _h2_pooled_roundtrip_incoming!(client, plan, address, secure, request, server_name, auto_protocol, proxy_config)
 
 Send `request` on a pooled HTTP/2 connection and return the response head.
 
-A request that a connection taken from the pool lost before the server could act
-on it is sent once more, on a newly dialed connection, whatever the retry
-settings; HTTP/1 does the same for a reused connection the server closed:
+Try a fresh connection once if a reused connection fails in any of these
+cases, independently of the request retry policy.
 
 - the connection took no stream for it, because it had closed, failed, or
   stopped taking streams (after a GOAWAY, or after a request on it timed out with
@@ -649,7 +648,9 @@ settings; HTTP/1 does the same for a reused connection the server closed:
 - the connection closed or was reset before the response head, and the request
   is idempotent with a body that can be sent again.
 
-A failure on a connection dialed for the request propagates.
+If the new connection negotiates HTTP/1 in automatic mode, use the current
+attempt's request for the fallback. A failure on a connection dialed for
+the request propagates.
 """
 function _h2_pooled_roundtrip_incoming!(
     client::Client,
@@ -659,22 +660,33 @@ function _h2_pooled_roundtrip_incoming!(
     request::Request,
     server_name::Union{Nothing,String},
     auto_protocol::Bool,
+    proxy_config::ProxyConfig,
 )::_IncomingResponse
-    # Made before the first send consumes the body.
+    # Save the initial body position before reserving a stream slot. A buffered
+    # upload shares its payload with this copy but has a separate cursor.
     template = _retryable_request_body(request) ? _copy_request(request) : nothing
     fresh = false
     while true
-        conn, claimed, reused = _acquire_h2_conn!(
-            client,
-            plan,
-            address,
-            secure,
-            request,
-            server_name;
-            allow_h1_alpn=auto_protocol,
-            auto_protocol=auto_protocol,
-            fresh=fresh,
-        )
+        conn, claimed, reused = try
+            _acquire_h2_conn!(
+                client,
+                plan,
+                address,
+                secure,
+                request,
+                server_name;
+                allow_h1_alpn=auto_protocol,
+                auto_protocol=auto_protocol,
+                fresh=fresh,
+            )
+        catch err
+            auto_protocol && _should_fallback_h2_to_h1(err) || rethrow()
+            # A previous stream may have consumed the original body's cursor.
+            # Fall back with this attempt's request, including its replay body.
+            return _roundtrip_incoming!(
+                client.transport, address, request, secure, server_name, proxy_config,
+            )
+        end
         try
             return _h2_roundtrip_incoming!(conn, request; pending_slot_claimed=claimed, pooled=true)
         catch caught
@@ -683,7 +695,7 @@ function _h2_pooled_roundtrip_incoming!(
             if reused && not_opened
                 # The request was never sent, so it can go as it is.
             elseif reused && template !== nothing && _h2_lost_request_error(err, request)
-                request = _copy_request(template::Request)
+                request = template::Request
             else
                 not_opened ? throw(err) : rethrow()
             end
@@ -692,9 +704,8 @@ function _h2_pooled_roundtrip_incoming!(
     end
 end
 
-# Whether an HTTP/2 request that failed with `err` after its stream opened was
-# lost unprocessed: a GOAWAY says so (RFC 9113 §6.8), and for an idempotent
-# request, so does the connection closing or resetting under it.
+# GOAWAY explicitly rejects this stream. A lost connection leaves processing
+# uncertain, so only idempotent methods can be sent again in that case.
 function _h2_lost_request_error(err, request::Request)::Bool
     err isa H2GoAwayError && return true
     _retryable_request_method(request.method) || return false
@@ -960,30 +971,16 @@ function _do_incoming!(
                     # A failed request leaves its pooled connection to the other
                     # requests on it; a failed connection is already closed and
                     # leaves the pool on the next acquire.
-                    try
-                        _h2_pooled_roundtrip_incoming!(
-                            client,
-                            proxy_plan,
-                            current_address,
-                            current_secure,
-                            send_request,
-                            current_server_name,
-                            protocol == :auto,
-                        )
-                    catch err
-                        if protocol == :auto && _should_fallback_h2_to_h1(err)
-                            _roundtrip_incoming!(
-                                client.transport,
-                                current_address,
-                                send_request,
-                                current_secure,
-                                current_server_name,
-                                proxy_config,
-                            )
-                        else
-                            rethrow(err)
-                        end
-                    end
+                    _h2_pooled_roundtrip_incoming!(
+                        client,
+                        proxy_plan,
+                        current_address,
+                        current_secure,
+                        send_request,
+                        current_server_name,
+                        protocol == :auto,
+                        proxy_config,
+                    )
                 else
                     _roundtrip_incoming!(
                         client.transport,
@@ -2492,10 +2489,11 @@ Redirects:
   sent there too.
 
 Retries (see the client guide for the default rules):
-- `retry = true`: retry failed attempts. An idempotent request that fails on a
-  reused connection the server already closed is resent either way. Over HTTP/2
-  so is any request that a reused connection never sent, and one that the
-  server's `GOAWAY` says it did not process if its body can be sent again.
+- `retry = true`: apply the retry policy to failed attempts. Even with
+  `retry = false`, the client can resend a replayable, idempotent request if a
+  reused connection drops before the response. On HTTP/2 it can also resend
+  any request that never opened a stream, or a replayable request the server
+  rejected with `GOAWAY`.
 - `retries = 4`: the most retries after the first attempt.
 - `retry_non_idempotent = false`: also retry methods other than `GET`, `HEAD`,
   `OPTIONS`, `TRACE`, `QUERY`, `PUT`, and `DELETE`.

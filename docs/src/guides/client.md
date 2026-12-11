@@ -299,9 +299,22 @@ hold:
 
 Retries wait a random, exponentially growing delay, or the delay that a 429 or
 503 response asks for in its `Retry-After` header, up to 20 seconds. Pass
-`retry = false` to turn retries off. Each `Transport` also has a
+`retry = false` to disable this retry policy. Each `Transport` also has a
 [`HTTP.RetryBucket`](@ref) that limits how many retries a burst of failures can
 trigger.
+
+A reused connection can close just as a request starts. The client handles
+this separately from the retry policy, even with `retry = false`. If the
+connection drops before a response, the server may already have processed the
+request. Only the idempotent methods listed above with replayable bodies can
+be resent in that case. An idempotency key alone does not qualify a `POST`.
+
+On HTTP/2 the client can also resend any method if the connection stopped
+accepting streams before the request started, or if the server's `GOAWAY`
+says it did not process that stream. In the first case the body is untouched.
+In the second case the body must be replayable. The HTTP/2 pool tries a
+fresh connection at most once per attempt. Any further failure goes to
+the retry policy.
 
 Pass `retry_if` to make your own decision:
 

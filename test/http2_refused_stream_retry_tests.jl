@@ -332,9 +332,8 @@ function _rsr_reused_request(client, url; method::String = "GET", body::String =
     end
 end
 
-# A request that a pooled connection lost before the server could act on it is
-# sent again on a new connection even with `retry = false`, as HTTP/1 resends an
-# idempotent request on a reused connection the server closed.
+# GOAWAY rules out processing the rejected stream. A connection loss does
+# not, so a POST must fail even when its body is replayable.
 @testset "HTTP/2 client resends requests a reused connection lost" begin
     for (scenario, method, resent) in (
         (:goaway, "GET", true),
