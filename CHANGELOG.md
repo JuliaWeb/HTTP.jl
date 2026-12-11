@@ -8,16 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- An HTTP/2 request that a pooled connection lost before the server saw it is
-  sent once more on a new connection, even with `retry = false`: when the
-  connection stopped taking streams just before the request opened one (after
-  a GOAWAY, or after another request on it timed out with no reply), when the
-  server's `GOAWAY` says it did not process the stream, and, for an idempotent
-  request, when the server closed the reused connection as the request started
-  (as HTTP/1 already did). These requests failed with `H2GoAwayError`,
-  `HTTP/2 connection is closed`, or `HTTP/2 read loop failed`: about 1 in 100
-  in a test where the server closes idle connections as requests start.
-  ([#1590])
+- When a reused HTTP/2 connection fails, the client tries a fresh connection
+  once even with `retry = false` if the stream never opened or the server
+  rejected it with `GOAWAY`. If the connection drops before a response and the
+  server may have processed the request, only idempotent methods qualify.
+  Once a stream opens, resending requires a replayable body. ([#1590])
 - A `HEAD` response whose handler returns an empty body no longer claims
   `Content-Length: 0`. The handler's own `Content-Length` header is kept, and
   without one the response has no `Content-Length` (RFC 9110 §8.6). A handler
@@ -49,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was accepted, and whether an overrun was caught depended on how fast the body
   was read. DATA padding counts against the window too (RFC 9113 §6.9.1), and a
   stream buffers at most its window. ([#1589])
+- Closing a WebSocket no longer takes about 50 ms when the peer answers the
+  close frame at once. `close` checked for the answer every 50 ms; it now wakes
+  as soon as the answer arrives, and still gives up after 5 s. This applies to
+  clients and to server handlers. ([#1593])
 
 ## [v2.17.1] - 2026-12-01
 
@@ -1962,5 +1961,6 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1582]: https://github.com/JuliaWeb/HTTP.jl/issues/1582
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
 [#1588]: https://github.com/JuliaWeb/HTTP.jl/issues/1588
-[#1589]: https://github.com/JuliaWeb/HTTP.jl/issues/1589
 [#1590]: https://github.com/JuliaWeb/HTTP.jl/issues/1590
+[#1589]: https://github.com/JuliaWeb/HTTP.jl/issues/1589
+[#1593]: https://github.com/JuliaWeb/HTTP.jl/issues/1593
