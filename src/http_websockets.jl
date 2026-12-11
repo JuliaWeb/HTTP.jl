@@ -1145,9 +1145,10 @@ connection with status 1000 when `f` returns, and returns the value of `f`.
 - `headers`, `query`, `subprotocols`: the handshake's headers, query
   parameters, and offered subprotocols.
 - `maxframesize = 16 MiB`, `maxfragmentation = 1024`: the largest incoming
-  frame, and the most frames in one message. Messages that have arrived but
-  not been received may hold up to four times `maxframesize` bytes; past that
-  the connection is closed with status 1008.
+  frame and the most frames in one message. The payloads of all fragments in
+  a message must also fit within `maxframesize` bytes (status 1009). Complete
+  messages waiting for `receive` share a separate limit of four times
+  `maxframesize` bytes (status 1008).
 - `compress = false`: offer permessage-deflate compression
   ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692)), used when the server
   accepts it.
@@ -1999,9 +2000,10 @@ address.
   so it sees methods defined after the server starts, as for `HTTP.serve!`.
   Without it, a handler edited with Revise keeps running its old code.
 - `maxframesize = 16 MiB`, `maxfragmentation = 1024`: the largest incoming
-  frame, and the most frames in one message. Messages that have arrived but
-  not been received may hold up to four times `maxframesize` bytes; past that
-  the connection is closed with status 1008.
+  frame and the most frames in one message. The payloads of all fragments in
+  a message must also fit within `maxframesize` bytes (status 1009). Complete
+  messages waiting for `receive` share a separate limit of four times
+  `maxframesize` bytes (status 1008).
 - `read_header_timeout`, `read_timeout`, `idle_timeout`: timeouts in seconds,
   all off by default, as for `HTTP.serve!`; each also has a nanosecond form
   ending in `_ns`. `read_header_timeout` limits the handshake, from accepting
