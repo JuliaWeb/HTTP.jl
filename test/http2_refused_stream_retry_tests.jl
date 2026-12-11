@@ -308,6 +308,15 @@ function _rsr_serve_reused!(listener; scenario::Symbol)
                             end
                             return
                         end
+                        # A response before END_STREAM can make the client send
+                        # RST_STREAM(NO_ERROR) to stop the upload. Finish reading
+                        # the request so this connection stays open for reuse.
+                        if !hf.end_stream
+                            while true
+                                frame = HT.read_frame!(reader)
+                                frame isa HT.DataFrame && frame.stream_id == hf.stream_id && frame.end_stream && break
+                            end
+                        end
                         encoded = HT.encode_header_block(encoder, HT.HeaderField[HT.HeaderField(":status", "200", false)])
                         _rsr_write_frame!(conn, HT.HeadersFrame(hf.stream_id, true, true, encoded))
                         answered = hf.stream_id
