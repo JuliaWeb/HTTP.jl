@@ -74,6 +74,28 @@ function _websocket_error_after_frames(frames::Vector{<:W.WsFrame}; maxframesize
     return err::W.WebSocketError
 end
 
+@testset "HTTP.WebSockets maxframesize applies across reads" begin
+    for client in (false, true)
+        ws = W.WebSocket(IOBuffer(), () -> nothing; maxframesize = 5, is_client = client)
+        function feed(opcode, text; fin = true)
+            frame = W.WsFrame(opcode = UInt8(opcode), payload = Vector{UInt8}(text),
+                              fin = fin, masked = !client, masking_key = (0x01, 0x02, 0x03, 0x04))
+            W._process_incoming_data!(ws, W.ws_encode_frame(frame))
+        end
+
+        # The last fragment may exactly fill the message budget.
+        feed(W.WsOpcode.TEXT, "hel"; fin = false)
+        feed(W.WsOpcode.CONTINUATION, "lo")
+        @test W.receive(ws) == "hello"
+
+        # A new message gets a fresh budget. Its fragments arrive in separate reads.
+        feed(W.WsOpcode.TEXT, "hel"; fin = false)
+        @test_throws W.WebSocketProtocolError feed(W.WsOpcode.CONTINUATION, "lo!"; fin = false)
+        @test ws.fragment_payload == Vector{UInt8}("hel")
+        @test !isready(ws)
+    end
+end
+
 @testset "HTTP.WebSockets server frame error branches" begin
     default_limited = W.WebSocket(IOBuffer(), () -> nothing; is_client = false)
     @test default_limited.maxframesize == W.DEFAULT_MAX_FRAME_SIZE
