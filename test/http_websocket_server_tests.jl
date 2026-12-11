@@ -74,6 +74,28 @@ function _websocket_error_after_frames(frames::Vector{<:W.WsFrame}; maxframesize
     return err::W.WebSocketError
 end
 
+@testset "HTTP.WebSockets maxframesize applies across reads" begin
+    for client in (false, true)
+        ws = W.WebSocket(IOBuffer(), () -> nothing; maxframesize = 5, is_client = client)
+        function feed(opcode, text; fin = true)
+            frame = W.WsFrame(opcode = UInt8(opcode), payload = Vector{UInt8}(text),
+                              fin = fin, masked = !client, masking_key = (0x01, 0x02, 0x03, 0x04))
+            W._process_incoming_data!(ws, W.ws_encode_frame(frame))
+        end
+
+        # The last fragment may exactly fill the message budget.
+        feed(W.WsOpcode.TEXT, "hel"; fin = false)
+        feed(W.WsOpcode.CONTINUATION, "lo")
+        @test W.receive(ws) == "hello"
+
+        # A new message gets a fresh budget. Its fragments arrive in separate reads.
+        feed(W.WsOpcode.TEXT, "hel"; fin = false)
+        @test_throws W.WebSocketProtocolError feed(W.WsOpcode.CONTINUATION, "lo!"; fin = false)
+        @test ws.fragment_payload == Vector{UInt8}("hel")
+        @test !isready(ws)
+    end
+end
+
 @testset "HTTP.WebSockets server frame error branches" begin
     default_limited = W.WebSocket(IOBuffer(), () -> nothing; is_client = false)
     @test default_limited.maxframesize == W.DEFAULT_MAX_FRAME_SIZE
@@ -131,6 +153,43 @@ end
     ])
     @test unexpected_data.message.code == 1002
     @test unexpected_data.message.reason == "unexpected new data frame"
+end
+
+@testset "HTTP.WebSockets close wakes when the peer answers its close frame" begin
+    # `close` sends a close frame and gives the peer up to 5 s to answer. It
+    # must wait on the read side closing, not check for it on a timer.
+    transport_closes = Ref(0)
+    ws = W.WebSocket(IOBuffer(), () -> (transport_closes[] += 1; nothing); is_client = false)
+    parked() = lock(() -> !isempty(ws.readclosed_cond.waitq), ws.readclosed_cond)
+    task = Threads.@spawn close(ws)
+    while !istaskdone(task) && !parked()
+        yield()
+    end
+    @test parked()
+    @test ws.writeclosed && !ws.readclosed && transport_closes[] == 0
+    # The peer's answer, as the read loop hands it over.
+    W._process_incoming_frame!(ws, _ws_frame(W.WsOpcode.CLOSE, UInt8[0x03, 0xe8]))
+    @test fetch(task) === nothing
+    @test W.isclosed(ws)
+    @test transport_closes[] == 1
+    @test ws.closebody.code == 1000
+    @test_throws W.WebSocketError W.receive(ws)
+
+    # A second `close` waiting with the first wakes when the first gives up.
+    ws = W.WebSocket(IOBuffer(), () -> nothing; is_client = false)
+    waiting = Threads.@spawn W._wait_read_closed!(ws, typemax(Int64))
+    while !istaskdone(waiting) && !parked()
+        yield()
+    end
+    @test parked()
+    close(ws, W.CloseFrameBody(1006, ""))
+    @test fetch(waiting) === nothing
+    @test W.isclosed(ws)
+
+    # The wait ends at its deadline with the read side still open.
+    ws = W.WebSocket(IOBuffer(), () -> nothing; is_client = false)
+    W._wait_read_closed!(ws, Int64(1))
+    @test !ws.readclosed
 end
 
 @testset "HTTP.WebSockets server listen! over ws" begin
