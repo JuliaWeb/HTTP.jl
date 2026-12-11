@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was accepted, and whether an overrun was caught depended on how fast the body
   was read. DATA padding counts against the window too (RFC 9113 §6.9.1), and a
   stream buffers at most its window. ([#1589])
+- An HTTP/2 request whose timeout passes while it waits to write its headers or
+  a body chunk no longer closes the connection under every other request on
+  it. The write failed at once, and the client treated that like a frame cut
+  short; other responses failed with `HTTP/2 write failed (caused by: i/o
+  timeout)` or `HTTP/2 connection is closed`. Now only the late request fails,
+  with its timeout, and send window it reserved goes back. ([#1591])
 - Closing a WebSocket no longer takes about 50 ms when the peer answers the
   close frame at once. `close` checked for the answer every 50 ms; it now wakes
   as soon as the answer arrives, and still gives up after 5 s. This applies to
@@ -1957,4 +1963,5 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
 [#1588]: https://github.com/JuliaWeb/HTTP.jl/issues/1588
 [#1589]: https://github.com/JuliaWeb/HTTP.jl/issues/1589
+[#1591]: https://github.com/JuliaWeb/HTTP.jl/issues/1591
 [#1593]: https://github.com/JuliaWeb/HTTP.jl/issues/1593

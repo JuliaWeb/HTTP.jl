@@ -3237,6 +3237,62 @@ function _build_bare_h2_connection()
     return conn, cleanup
 end
 
+# A request whose write deadline passed while it waited (here: set in the past)
+# fails on its own. Writing would fail before a byte went out, and failing the
+# shared connection for that would end every other response on it.
+@testset "HTTP/2 request past its write deadline leaves the connection to the others" begin
+    gate = Channel{Nothing}(1)
+    server = HT.listen!("127.0.0.1", 0; listenany = true) do stream
+        req = HT.startread(stream)
+        HT.setstatus(stream, 200)
+        HT.startwrite(stream)
+        if req.target == "/slow"
+            write(stream, "first;")
+            take!(gate)
+            write(stream, "second;")
+        else
+            write(stream, "ok")
+        end
+        return nothing
+    end
+    address = HT.server_addr(server)
+    conn = HT.connect_h2!(address; secure = false)
+    request(target; method = "GET", body = HT.EmptyBody(), content_length = 0) =
+        HT.Request(method, target; host = address, body, content_length)
+    try
+        slow = HT.h2_roundtrip!(conn, request("/slow"))
+        # The deadline has passed before the request writes its HEADERS.
+        late = request("/late")
+        HT.set_deadline!(HT.get_request_context(late), 1)
+        @test_throws Reseau.IOPoll.DeadlineExceededError HT.h2_roundtrip!(conn, late)
+        # It passes after the HEADERS, before the first DATA frame; the send
+        # window it reserved goes back.
+        window = lock(() -> conn.conn_send_window, conn.state_lock)
+        produced = Ref(false)
+        upload_ref = Ref{HT.Request}()
+        body = HT.CallbackBody(dst -> begin
+            produced[] && return 0
+            produced[] = true
+            HT.set_deadline!(HT.get_request_context(upload_ref[]), 1)
+            copyto!(dst, 1, codeunits("data"), 1, 4)
+            return 4
+        end, () -> nothing)
+        upload = request("/upload"; method = "POST", body, content_length = -1)
+        upload_ref[] = upload
+        @test_throws Reseau.IOPoll.DeadlineExceededError HT.h2_roundtrip!(conn, upload)
+        @test lock(() -> conn.conn_send_window, conn.state_lock) == window
+        put!(gate, nothing)
+        @test String(_read_all_h2_body(slow.body)) == "first;second;"
+        @test !(@atomic conn.closed)
+        @test String(_read_all_h2_body(HT.h2_roundtrip!(conn, request("/ok")).body)) == "ok"
+    finally
+        isready(gate) || HTTP.@try_ignore put!(gate, nothing)
+        close(conn)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+end
+
 @testset "HTTP/2 client send-window waits end on credit, send close, or the deadline" begin
     conn, cleanup = _build_bare_h2_connection()
     try
