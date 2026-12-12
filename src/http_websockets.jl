@@ -39,6 +39,8 @@ import .._client_for_request
 import .._conn_reader_available
 import .._conn_stream
 import .._call_handler
+import .._close_deadline_watch!
+import .._DeadlineWatch
 import .._copy_request
 import .._copy_request_for_send
 import .._cookie_header
@@ -98,6 +100,7 @@ import ..Stream
 import .._clear_deadlines!
 import .._resolve_server_timeout_ns
 import .._wait_after_accept_error
+import .._wait_until!
 import ..@_spawn_interactive
 
 include("http_websocket_pmce.jl")
@@ -167,6 +170,9 @@ mutable struct WebSocket{S,C}
     readtask::Union{Nothing,Task}
     readclosed::Bool
     writeclosed::Bool
+    # Notified, under its lock, after `readclosed` is set; `close` waits on it
+    # for the peer's answer to a close frame.
+    readclosed_cond::Threads.Condition
     closelock::ReentrantLock
     sendlock::ReentrantLock
     handshake_request::Union{Nothing,Request}
@@ -211,6 +217,7 @@ function WebSocket(
         nothing,
         false,
         false,
+        Threads.Condition(),
         ReentrantLock(),
         ReentrantLock(),
         nothing,
@@ -300,6 +307,38 @@ function _queue_close!(ws::WebSocket, body::CloseFrameBody)::Nothing
     ws.readclosed = true
     if isopen(ws.readchannel)
         close(ws.readchannel, WebSocketError(body))
+    end
+    _notify_read_closed!(ws)
+    return nothing
+end
+
+# Wakes the `close` calls waiting for the read side to close. Callers set
+# `ws.readclosed` first; notifying under the lock means a `close` that saw it
+# unset is already waiting.
+function _notify_read_closed!(ws::WebSocket)::Nothing
+    @lock ws.readclosed_cond notify(ws.readclosed_cond; all=true)
+    return nothing
+end
+
+# How long `close` waits for the peer to answer its close frame.
+const _WS_CLOSE_WAIT_NS = Int64(5_000_000_000)
+
+# Waits until the read side of `ws` closes, as when the peer's answer to a close
+# frame arrives or the connection ends, or until `deadline_ns` (an absolute
+# `time_ns()` value) passes.
+function _wait_read_closed!(ws::WebSocket, deadline_ns::Int64)::Nothing
+    cond = ws.readclosed_cond
+    watch = nothing
+    lock(cond)
+    try
+        while !ws.readclosed && Int64(time_ns()) < deadline_ns
+            watch === nothing && (watch = _DeadlineWatch())
+            _wait_until!(watch::_DeadlineWatch, cond, deadline_ns)
+        end
+    finally
+        unlock(cond)
+        # Ends the watcher now rather than at the deadline.
+        watch === nothing || _close_deadline_watch!(watch::_DeadlineWatch)
     end
     return nothing
 end
@@ -793,14 +832,9 @@ function close(ws::WebSocket, body::Union{Nothing,CloseFrameBody}=nothing)
     end
     if !ws.readclosed
         # Give the peer time to answer the close frame, if one was sent.
-        if !abnormal
-            deadline = time() + 5.0
-            while time() < deadline
-                ws.readclosed && break
-                IOPoll.sleep(0.05)
-            end
-        end
+        abnormal || _wait_read_closed!(ws, Int64(time_ns()) + _WS_CLOSE_WAIT_NS)
         ws.readclosed = true
+        _notify_read_closed!(ws)
     end
     @try_ignore begin
         ws.close_transport!()
@@ -1111,9 +1145,10 @@ connection with status 1000 when `f` returns, and returns the value of `f`.
 - `headers`, `query`, `subprotocols`: the handshake's headers, query
   parameters, and offered subprotocols.
 - `maxframesize = 16 MiB`, `maxfragmentation = 1024`: the largest incoming
-  frame, and the most frames in one message. Messages that have arrived but
-  not been received may hold up to four times `maxframesize` bytes; past that
-  the connection is closed with status 1008.
+  frame and the most frames in one message. The payloads of all fragments in
+  a message must also fit within `maxframesize` bytes (status 1009). Complete
+  messages waiting for `receive` share a separate limit of four times
+  `maxframesize` bytes (status 1008).
 - `compress = false`: offer permessage-deflate compression
   ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692)), used when the server
   accepts it.
@@ -1965,9 +2000,10 @@ address.
   so it sees methods defined after the server starts, as for `HTTP.serve!`.
   Without it, a handler edited with Revise keeps running its old code.
 - `maxframesize = 16 MiB`, `maxfragmentation = 1024`: the largest incoming
-  frame, and the most frames in one message. Messages that have arrived but
-  not been received may hold up to four times `maxframesize` bytes; past that
-  the connection is closed with status 1008.
+  frame and the most frames in one message. The payloads of all fragments in
+  a message must also fit within `maxframesize` bytes (status 1009). Complete
+  messages waiting for `receive` share a separate limit of four times
+  `maxframesize` bytes (status 1008).
 - `read_header_timeout`, `read_timeout`, `idle_timeout`: timeouts in seconds,
   all off by default, as for `HTTP.serve!`; each also has a nanosecond form
   ending in `_ns`. `read_header_timeout` limits the handshake, from accepting

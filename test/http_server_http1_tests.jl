@@ -1689,6 +1689,33 @@ end
     end
 end
 
+@testset "HTTP server HEAD responses send only the GET body's Content-Length" for start in (HT.serve!, (h, args...; kw...) -> HT.listen!(HT.streamhandler(h), args...; kw...))
+    # A handler may skip building the body for HEAD, so an empty body says
+    # nothing about the GET body's length (RFC 9110 §8.6, #1581).
+    body = "hello world\n"
+    server = start("127.0.0.1", 0; listenany = true) do request
+        head = request.method == "HEAD"
+        request.target == "/explicit" && return HT.Response(200, ["Content-Length" => "12"], head ? UInt8[] : Vector{UInt8}(body))
+        request.target == "/full" && return HT.Response(200, body)
+        return HT.Response(200, head ? "" : body)
+    end
+    function head_content_length(target)
+        raw = _raw_http_request(HT.port(server), "HEAD $(target) HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        @test startswith(raw, "HTTP/1.1 200 OK\r\n")
+        @test endswith(raw, "\r\n\r\n")
+        m = match(r"\r\ncontent-length: ([^\r]*)\r\n"i, raw)
+        return m === nothing ? nothing : m[1]
+    end
+    try
+        @test head_content_length("/explicit") == "12"
+        @test head_content_length("/full") == "12"
+        @test head_content_length("/empty") === nothing
+    finally
+        _run_test_operation(() -> HT.forceclose(server))
+        _run_test_operation(() -> wait(server))
+    end
+end
+
 @testset "HTTP server ordinary handlers end an HTTP/1.0 streaming body by closing" begin
     # HTTP/1.0 has no chunked framing: a body of unknown length is sent as is and
     # the connection closes after it, even when the client asked for keep-alive.

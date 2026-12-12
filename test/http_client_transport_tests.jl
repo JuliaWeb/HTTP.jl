@@ -125,39 +125,115 @@ end
     @test_throws ArgumentError HT.Transport(max_conns_per_host = -1)
 end
 
-@testset "HTTP request head wait propagates a failed writer without progress" begin
-    state = HT._RequestWriteState(false)
-    writer = Task(() -> error("writer failed before publishing progress"))
-    schedule(writer)
-    @test_throws TaskFailedException HT._wait_request_head!(state, writer, Int64(0))
-    @test !HT._request_write_head_written(state)
-    @test !HT._request_write_done(state)
-    @test istaskfailed(writer)
-    @test_throws TaskFailedException HT._wait_request_head!(state, writer, Int64(1))
+@testset "HTTP request head is written without reading the body" begin
+    # `roundtrip!` sends the head itself and reads the response right after;
+    # only the body is left to the upload task (#1582).
+    plan = HT._ProxyPlan(HT._ProxyPlanMode.DIRECT, nothing, "example.com", "http://example.com")
+    for (content_length, chunked) in ((5, false), (-1, true))
+        body = HT.CallbackBody(dst -> error("the head was written with the body"), () -> nothing)
+        request = HT.Request("PUT", "/upload"; host = "example.com", body = body, content_length = content_length)
+        io = IOBuffer()
+        use_chunked, _ = HT._send_request_head!(IOBuffer(), io, request, plan)
+        @test use_chunked == chunked
+        head = HT.read_request(IOBuffer(take!(io)))
+        @test head.method == "PUT"
+        @test head.content_length == content_length
+    end
 end
 
-@testset "HTTP transport waiter uses deterministic wake state" begin
+@testset "HTTP transport waiter wakes on its signal or at its deadline" begin
     transport = HT.Transport()
-    waiter = HT._ConnWaiter("http://waiter.test")
-    wait_calls = Ref(0)
-    wait_for = (predicate, _timeout_seconds; kwargs...) -> begin
-        wait_calls[] += 1
-        @atomic :release waiter.state = HT._CONN_WAITER_DIAL
-        @test predicate()
-        return :ok
-    end
     try
-        result = HT._wait_for_conn!(
-            transport,
-            waiter,
-            Int64(10);
-            clock_ns = () -> Int64(0),
-            wait_for = wait_for,
-        )
-        @test result === :dial
-        @test wait_calls[] == 1
+        # A waiter with a deadline far away waits on its signal, registered with
+        # the transport's deadline watch, and wakes when it is promoted.
+        waiter = HT._ConnWaiter("http://waiter.test")
+        lock(() -> HT._enqueue_waiter_locked!(transport, waiter), transport.lock)
+        task = errormonitor(Threads.@spawn HT._wait_for_conn!(transport, waiter, typemax(Int64)))
+        while !istaskdone(task) && lock(() -> isempty(transport.deadline_watch.conds), transport.deadline_watch.lock)
+            yield()
+        end
+        lock(() -> HT._remove_waiter_locked!(transport, waiter.key, waiter), transport.lock)
+        @atomic :release waiter.state = HT._CONN_WAITER_DIAL
+        HT._notify_waiter!(waiter)
+        @test fetch(task) === :dial
+        @test isempty(transport.deadline_watch.conds)
+
+        # The deadline watch alone wakes a waiter whose deadline passes: the clock
+        # reads before the deadline first, then after it.
+        waiter = HT._ConnWaiter("http://waiter.test")
+        lock(() -> HT._enqueue_waiter_locked!(transport, waiter), transport.lock)
+        clock_reads = Ref(0)
+        clock_ns = () -> (clock_reads[] += 1) == 1 ? Int64(0) : Int64(20)
+        @test_throws Reseau.IOPoll.DeadlineExceededError HT._wait_for_conn!(transport, waiter, Int64(10); clock_ns = clock_ns)
+        @test clock_reads[] == 2
+        @test (@atomic waiter.state) == HT._CONN_WAITER_CANCELED
+        @test !haskey(transport.waiters, waiter.key)
+        @test isempty(transport.deadline_watch.conds)
     finally
         close(transport)
+    end
+    # Closing the transport wakes the watcher, which ends once it finds no registration.
+    watch = transport.deadline_watch
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
+end
+
+@testset "cancel! ends an HTTP/1 request waiting for a pooled connection" begin
+    # At max_conns_per_host a request waits for a connection to free up.
+    # `cancel!` must end that wait at once with the request's CanceledError.
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    address = ND.join_host_port("127.0.0.1", Int((NC.addr(listener)::NC.SocketAddrV4).port))
+    accepted = Channel{NC.Conn}(1)
+    server_task = errormonitor(Threads.@spawn put!(accepted, NC.accept(listener)))
+    transport = HT.Transport(max_conns_per_host = 1)
+    plan = HT._proxy_plan(transport.proxy, false, address)
+    held = nothing
+    server_conn = nothing
+    try
+        held = HT._acquire_conn!(transport, plan, address, false, nothing)
+        server_conn = take!(accepted)
+        request = HT.Request("GET", "/waits"; host = address)
+        ctx = HT.get_request_context(request)
+        task = Threads.@spawn try
+            HT.roundtrip!(transport, address, request)
+        catch err
+            err
+        finally
+            lock(() -> notify(transport.waiter_condition), transport.lock)
+        end
+        @test _wait_for_transport_waiter_or_task!(transport, plan.pool_key, task)
+        HT.cancel!(ctx; message = "user gave up")
+        # The request leaves the queue before `cancel!` returns, so the
+        # connection freed below goes to no one.
+        @test lock(() -> !haskey(transport.waiters, plan.pool_key), transport.lock)
+        HT._close_owned_conn!(transport, held::HT.Conn)
+        held = nothing
+        err = fetch(task)
+        @test err isa HT.CanceledError
+        @test err isa HT.CanceledError && err.message == "user gave up"
+        @test lock(() -> HT._conn_slots_locked(transport, plan.pool_key) == 0, transport.lock)
+        @test isempty(ctx.cancel_callbacks)
+
+        # A context canceled before the wait fails it at once; a waiter already
+        # handed a slot to dial keeps it.
+        ctx = HT.RequestContext()
+        HT.cancel!(ctx; message = "already canceled")
+        waiter = HT._ConnWaiter(plan.pool_key)
+        lock(() -> HT._enqueue_waiter_locked!(transport, waiter), transport.lock)
+        @test_throws HT.CanceledError("already canceled") HT._wait_for_conn!(transport, waiter, Int64(0), ctx)
+        @test lock(() -> !haskey(transport.waiters, plan.pool_key), transport.lock)
+        waiter = HT._ConnWaiter(plan.pool_key)
+        @atomic :release waiter.state = HT._CONN_WAITER_DIAL
+        @test HT._wait_for_conn!(transport, waiter, Int64(0), ctx) === :dial
+        @test isempty(ctx.cancel_callbacks)
+        _wait_task!(server_task)
+    finally
+        held === nothing || HT._close_owned_conn!(transport, held::HT.Conn)
+        server_conn === nothing || HTTP.@try_ignore NC.close(server_conn::NC.Conn)
+        close(transport)
+        HTTP.@try_ignore NC.close(listener)
     end
 end
 
@@ -768,6 +844,89 @@ end
         _wait_task!(server_task)
     finally
         close(transport)
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
+@testset "HTTP client transport closes the body when the request head cannot be written" begin
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    address = ND.join_host_port("127.0.0.1", Int(laddr.port))
+    transport = HT.Transport(; proxy = HT.ProxyConfig())
+    reads = Ref(0)
+    closes = Ref(0)
+    body = HT.CallbackBody(dst -> (reads[] += 1; 0), () -> (closes[] += 1))
+    headers = HT.Headers()
+    HT.appendheader(headers, "Bad Name" => "x")
+    request = HT.Request("POST", "/upload"; host = address, headers = headers, body = body, content_length = 1)
+    try
+        @test_throws HT.ProtocolError HT.roundtrip!(transport, address, request)
+        @test reads[] == 0
+        @test closes[] == 1
+    finally
+        close(transport)
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
+@testset "HTTP client transport stops a 100-continue upload when the final response comes first" begin
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    address = ND.join_host_port("127.0.0.1", Int(laddr.port))
+    server_task = errormonitor(Threads.@spawn begin
+        conn = NC.accept(listener)
+        try
+            request = HT.read_request(HT._ConnReader(conn))
+            @test HT.header(request.headers, "Expect") == "100-continue"
+            _write_all_tcp!(conn, collect(codeunits("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")))
+        finally
+            HTTP.@try_ignore NC.close(conn)
+        end
+        return nothing
+    end)
+    transport = HT.Transport(; proxy = HT.ProxyConfig())
+    reads = Ref(0)
+    body_closed = Base.Event()
+    body = HT.CallbackBody(dst -> (reads[] += 1; 0), () -> notify(body_closed))
+    headers = HT.Headers()
+    HT.setheader(headers, "Expect", "100-continue")
+    request = HT.Request("POST", "/upload"; host = address, headers = headers, body = body, content_length = 5)
+    try
+        response = HT.roundtrip!(transport, address, request)
+        @test response.status == 401
+        # The upload task wakes on the final response and ends without the body.
+        wait(body_closed)
+        @test reads[] == 0
+        _wait_task!(server_task)
+    finally
+        close(transport)
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
+@testset "HTTP client sends a 100-continue body once the wait times out" begin
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    address = ND.join_host_port("127.0.0.1", Int(laddr.port))
+    # The server never sends `100 Continue`; it reads the body and answers.
+    server_task = errormonitor(Threads.@spawn begin
+        conn = NC.accept(listener)
+        try
+            request = HT.read_request(HT._ConnReader(conn))
+            @test String(_read_all_transport_body_bytes(request.body)) == "hello"
+            _write_response_to_conn!(conn, request; body_text = "done", close_conn = true)
+        finally
+            HTTP.@try_ignore NC.close(conn)
+        end
+        return nothing
+    end)
+    try
+        response = HT.post("http://$(address)/upload", ["Expect" => "100-continue"], "hello";
+            expect_continue_timeout = 0.05, protocol = :h1, proxy = HT.ProxyConfig(), retry = false)
+        @test response.status == 200
+        @test String(response.body) == "done"
+        _wait_task!(server_task)
+    finally
         HTTP.@try_ignore NC.close(listener)
     end
 end

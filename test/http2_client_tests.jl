@@ -815,8 +815,19 @@ end
         request_timeout_ns, timeout_config = HT._resolve_request_timeout_settings(0, 0, 0, 60)
         HT._apply_request_timeout_settings!(HT.get_request_context(request), request_timeout_ns, timeout_config)
         response = HT.h2_roundtrip!(h2_conn, request)
+        # The reader waits on the stream's condition, with its read deadline
+        # registered, and the DATA frame wakes it.
+        body = response.body::HT.H2Body
+        watch = h2_conn.deadline_watch
+        reader = errormonitor(Threads.@spawn String(_read_all_h2_body(body)))
+        while !istaskdone(reader) && lock(() -> isempty(watch.conds), watch.lock)
+            yield()
+        end
+        # The reader registers while it holds the stream lock and releases it by parking.
+        @test lock(() -> !isempty(body.state.condition.waitq), body.state.lock)
         put!(release_body, nothing)
-        @test String(_read_all_h2_body(response.body)) == "ok"
+        @test fetch(reader) == "ok"
+        @test isempty(h2_conn.deadline_watch.conds)
         _wait_task_h2!(server_task)
     finally
         isready(release_body) || HTTP.@try_ignore put!(release_body, nothing)
@@ -824,6 +835,12 @@ end
         close(h2_conn)
         HTTP.@try_ignore NC.close(listener)
     end
+    # Closing the connection wakes the watcher, which ends once it finds no registration.
+    watch = h2_conn.deadline_watch
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
 end
 
 @testset "HTTP/2 client write_idle_timeout bounds flow-control stalls" begin
@@ -1339,21 +1356,26 @@ function _h2_serve_scripted_response(respond!)
 end
 
 # Runs one request against a scripted origin and returns the error the
-# roundtrip (or the body read) raised, or `nothing` when it succeeded.
-function _h2_scripted_roundtrip_error(address::String, target::String)
-    h2_conn = HT.connect_h2!(address; secure = false)
+# roundtrip (or the body read) raised, or the body bytes when it succeeded.
+function _h2_scripted_roundtrip_result(address::String, target::String; http2_settings::HT.HTTP2Settings = HT.HTTP2Settings())
+    h2_conn = HT.connect_h2!(address; secure = false, http2_settings)
     try
         request = HT.Request("GET", target; host = address, body = HT.EmptyBody(), content_length = 0)
         return try
             response = HT.h2_roundtrip!(h2_conn, request)
             _read_all_h2_body(response.body)
-            nothing
         catch err
             err
         end
     finally
         close(h2_conn)
     end
+end
+
+# Like `_h2_scripted_roundtrip_result`, but `nothing` when the request succeeded.
+function _h2_scripted_roundtrip_error(address::String, target::String; http2_settings::HT.HTTP2Settings = HT.HTTP2Settings())
+    result = _h2_scripted_roundtrip_result(address, target; http2_settings)
+    return result isa Exception ? result : nothing
 end
 
 @testset "HTTP/2 client skips informational responses before the final head (#1360)" begin
@@ -3023,9 +3045,8 @@ end
         @test wu isa HT.WindowUpdateFrame
         @test (wu::HT.WindowUpdateFrame).stream_id == UInt32(0)
         @test (wu::HT.WindowUpdateFrame).window_size_increment == UInt32(2_097_152 - 65_535)
-        # The per-stream receive buffer cap is derived from the window: it grows to
-        # the initial window when that exceeds the default cap.
-        @test conn.max_buffered_bytes == 1_048_576
+        # Every stream gets the advertised window as its receive window.
+        @test conn.recv_window_size == 1_048_576
     finally
         conn === nothing || HTTP.@try_ignore close(conn)
         HTTP.@try_ignore NC.close(listener)
@@ -3068,7 +3089,7 @@ end
         # client's SETTINGS ACK, never a WindowUpdateFrame.
         @test (settings::HT.SettingsFrame).settings == Pair{UInt16, UInt32}[UInt16(0x2) => UInt32(0)]
         @test !(frames[2] isa HT.WindowUpdateFrame)
-        @test conn.max_buffered_bytes == HT._H2_DEFAULT_MAX_BUFFERED_BYTES
+        @test conn.recv_window_size == HT._H2_DEFAULT_WINDOW_SIZE
     finally
         conn === nothing || HTTP.@try_ignore close(conn)
         HTTP.@try_ignore NC.close(listener)
@@ -3108,8 +3129,8 @@ end
         # it exceeds it.
         @test (settings::HT.SettingsFrame).settings ==
             Pair{UInt16, UInt32}[UInt16(0x2) => UInt32(0), UInt16(0x4) => UInt32(16_384)]
-        # A window below the default cap keeps the default per-stream buffer cap.
-        @test conn.max_buffered_bytes == HT._H2_DEFAULT_MAX_BUFFERED_BYTES
+        # A window below the default is the streams' receive window too.
+        @test conn.recv_window_size == 16_384
     finally
         conn === nothing || HTTP.@try_ignore close(conn)
         HTTP.@try_ignore NC.close(listener)
@@ -3194,7 +3215,7 @@ function _build_bare_h2_connection()
         typemax(UInt32),
         true,
         HT._H2_DEFAULT_MAX_HEADER_BLOCK_BYTES,
-        HT._H2_DEFAULT_MAX_BUFFERED_BYTES,
+        HT._H2_DEFAULT_WINDOW_SIZE,
         UInt32(0),
         nothing,
         UInt8[],
@@ -3206,6 +3227,7 @@ function _build_bare_h2_connection()
         false,
         UInt8[],
         Vector{UInt8}(undef, 26),
+        HT._DeadlineWatch(),
     )
     cleanup = () -> begin
         close(client_tcp)
@@ -3215,55 +3237,221 @@ function _build_bare_h2_connection()
     return conn, cleanup
 end
 
-@testset "HTTP/2 client send-window waiter lifecycle" begin
-    conn, cleanup = _build_bare_h2_connection()
-    stream_id = UInt32(1)
-    wait_calls = Ref(0)
+# A request whose write deadline passed while it waited (here: set in the past)
+# fails on its own. Writing would fail before a byte went out, and failing the
+# shared connection for that would end every other response on it.
+@testset "HTTP/2 request past its write deadline leaves the connection to the others" begin
+    gate = Channel{Nothing}(1)
+    server = HT.listen!("127.0.0.1", 0; listenany = true) do stream
+        req = HT.startread(stream)
+        HT.setstatus(stream, 200)
+        HT.startwrite(stream)
+        if req.target == "/slow"
+            write(stream, "first;")
+            take!(gate)
+            write(stream, "second;")
+        else
+            write(stream, "ok")
+        end
+        return nothing
+    end
+    address = HT.server_addr(server)
+    conn = HT.connect_h2!(address; secure = false)
+    request(target; method = "GET", body = HT.EmptyBody(), content_length = 0) =
+        HT.Request(method, target; host = address, body, content_length)
     try
+        slow = HT.h2_roundtrip!(conn, request("/slow"))
+        # The deadline has passed before the request writes its HEADERS.
+        late = request("/late")
+        HT.set_deadline!(HT.get_request_context(late), 1)
+        @test_throws Reseau.IOPoll.DeadlineExceededError HT.h2_roundtrip!(conn, late)
+        # It passes after the HEADERS, before the first DATA frame; the send
+        # window it reserved goes back.
+        window = lock(() -> conn.conn_send_window, conn.state_lock)
+        produced = Ref(false)
+        upload_ref = Ref{HT.Request}()
+        body = HT.CallbackBody(dst -> begin
+            produced[] && return 0
+            produced[] = true
+            HT.set_deadline!(HT.get_request_context(upload_ref[]), 1)
+            copyto!(dst, 1, codeunits("data"), 1, 4)
+            return 4
+        end, () -> nothing)
+        upload = request("/upload"; method = "POST", body, content_length = -1)
+        upload_ref[] = upload
+        @test_throws Reseau.IOPoll.DeadlineExceededError HT.h2_roundtrip!(conn, upload)
+        @test lock(() -> conn.conn_send_window, conn.state_lock) == window
+        put!(gate, nothing)
+        @test String(_read_all_h2_body(slow.body)) == "first;second;"
+        @test !(@atomic conn.closed)
+        @test String(_read_all_h2_body(HT.h2_roundtrip!(conn, request("/ok")).body)) == "ok"
+    finally
+        isready(gate) || HTTP.@try_ignore put!(gate, nothing)
+        close(conn)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+end
+
+@testset "HTTP/2 client send-window waits end on credit, send close, or the deadline" begin
+    conn, cleanup = _build_bare_h2_connection()
+    try
+        stream_id = (HT._try_register_stream_locked!(conn)::HT.H2StreamState).stream_id
         lock(conn.state_lock)
         try
             conn.stream_send_window[stream_id] = 0
             conn.conn_send_window = 0
-            @test !HT._h2_send_window_ready_locked(conn, stream_id)
-
-            @atomic :release conn.closed = true
-            @test HT._h2_send_window_ready_locked(conn, stream_id)
-            @atomic :release conn.closed = false
-
-            conn.conn_error = HT.ProtocolError("test connection error")
-            @test HT._h2_send_window_ready_locked(conn, stream_id)
-            conn.conn_error = nothing
-
-            push!(conn.send_closed_streams, stream_id)
-            @test HT._h2_send_window_ready_locked(conn, stream_id)
-            delete!(conn.send_closed_streams, stream_id)
-
-            delete!(conn.stream_send_window, stream_id)
-            @test HT._h2_send_window_ready_locked(conn, stream_id)
-
-            conn.stream_send_window[stream_id] = 1
-            conn.conn_send_window = 1
-            @test HT._h2_send_window_ready_locked(conn, stream_id)
-
-            conn.stream_send_window[stream_id] = 0
-            conn.conn_send_window = 0
-            wait_for = (predicate, _timeout_seconds; kwargs...) -> begin
-                wait_calls[] += 1
-                @test !predicate()
-                return :timed_out
-            end
-            @test_throws Reseau.IOPoll.DeadlineExceededError HT._wait_h2_send_window_locked!(
-                conn,
-                stream_id,
-                Int64(10);
-                clock_ns = () -> Int64(0),
-                wait_for = wait_for,
-            )
+        finally
+            unlock(conn.state_lock)
+        end
+        # A deadline that has passed fails the reservation without waiting.
+        @test_throws Reseau.IOPoll.DeadlineExceededError HT._reserve_send_window!(conn, stream_id, 1, Int64(10))
+        # A clock still before that deadline makes the writer wait; the deadline
+        # watch alone wakes it, since nothing else notifies the condition.
+        lock(conn.state_lock)
+        try
+            HT._wait_h2_send_window_locked!(conn, Int64(10); clock_ns = () -> Int64(0))
             @test conn.stream_send_window[stream_id] == 0
         finally
             unlock(conn.state_lock)
         end
-        @test wait_calls[] == 1
+        @test isempty(conn.deadline_watch.conds)
+
+        # A writer with a deadline far away waits on the condition, registered
+        # with the watch, and wakes for credit and for a closed send side.
+        registered() = lock(() -> !isempty(conn.deadline_watch.conds), conn.deadline_watch.lock)
+        function reserve_in_task()
+            task = errormonitor(Threads.@spawn HT._reserve_send_window!(conn, stream_id, 100, typemax(Int64)))
+            while !istaskdone(task) && !registered()
+                yield()
+            end
+            return task
+        end
+        task = reserve_in_task()
+        @test lock(() -> conn.deadline_watch.deadlines == [typemax(Int64)], conn.deadline_watch.lock)
+        # The writer registers while it holds `state_lock` and releases it by parking.
+        @test lock(() -> !isempty(conn.window_condition.waitq), conn.state_lock)
+        lock(conn.state_lock)
+        try
+            conn.stream_send_window[stream_id] = 40
+            conn.conn_send_window = 70
+            notify(conn.window_condition; all = true)
+        finally
+            unlock(conn.state_lock)
+        end
+        @test fetch(task) == 40
+        @test isempty(conn.deadline_watch.conds)
+
+        task = reserve_in_task()
+        HT._mark_h2_send_closed!(conn, stream_id)
+        @test fetch(task) == 0
+        @test isempty(conn.deadline_watch.conds)
+    finally
+        HT._close_deadline_watch!(conn.deadline_watch)
+        cleanup()
+    end
+end
+
+@testset "HTTP/2 client header waits with a deadline wake on the response or the deadline" begin
+    conn, cleanup = _build_bare_h2_connection()
+    try
+        state = HT._try_register_stream_locked!(conn)::HT.H2StreamState
+        # The clock reads before the deadline first, so the wait starts, and only
+        # the deadline watch can end it; then it reads after the deadline.
+        clock_reads = Ref(0)
+        clock_ns = () -> (clock_reads[] += 1) == 1 ? Int64(0) : Int64(20)
+        @test_throws Reseau.IOPoll.DeadlineExceededError HT._wait_stream_headers!(conn, state, Int64(10); clock_ns = clock_ns)
+        @test clock_reads[] == 2
+        @test isempty(conn.deadline_watch.conds)
+
+        # With a deadline far away the wait parks on the stream's condition, as
+        # one without a deadline does, and the response headers wake it.
+        task = errormonitor(Threads.@spawn HT._wait_stream_headers!(conn, state, typemax(Int64)))
+        while !istaskdone(task) && lock(() -> isempty(conn.deadline_watch.conds), conn.deadline_watch.lock)
+            yield()
+        end
+        @test lock(() -> conn.deadline_watch.deadlines == [typemax(Int64)], conn.deadline_watch.lock)
+        # The waiter registers while it holds the stream lock and releases it by parking.
+        @test lock(() -> !isempty(state.condition.waitq), state.lock)
+        lock(state.lock)
+        try
+            state.headers_complete = true
+            notify(state.condition)
+        finally
+            unlock(state.lock)
+        end
+        fetch(task)
+        @test isempty(conn.deadline_watch.conds)
+    finally
+        HT._close_deadline_watch!(conn.deadline_watch)
+        cleanup()
+    end
+end
+
+@testset "HTTP/2 read loop exit refuses or fails a stream that registers while it closes" begin
+    # The read loop can read no more frames and every stream is done, so it
+    # closes the connection. A stream must not register between that check and
+    # the close: no one would fail it, and its request would wait forever.
+    conn, cleanup = _build_bare_h2_connection()
+    try
+        in_window = Channel{Nothing}(1)
+        release = Channel{Nothing}(1)
+        closer = errormonitor(Threads.@spawn HT._close_h2_if_streams_done!(
+            conn;
+            on_streams_done = () -> (put!(in_window, nothing); take!(release)),
+        ))
+        take!(in_window)
+        # The closer is between its check and the close. Registration needs
+        # `state_lock`, which the closer holds until the connection is closed.
+        late = nothing
+        if trylock(conn.state_lock)
+            try
+                late = HT._try_register_stream_locked!(conn)
+            finally
+                unlock(conn.state_lock)
+            end
+        end
+        @test late === nothing
+        request = errormonitor(Threads.@spawn try
+            HT._try_register_stream_locked!(conn)
+        catch err
+            err
+        end)
+        put!(release, nothing)
+        @test fetch(closer)
+        @test @atomic conn.closed
+        err = fetch(request)
+        @test err isa HT.ProtocolError
+        @test occursin("connection is closed", sprint(showerror, err))
+        # No stream is left that nobody will fail.
+        @test lock(() -> all(state -> state.stream_done, values(conn.streams)), conn.state_lock)
+    finally
+        cleanup()
+    end
+end
+
+@testset "HTTP/2 read loop exit keeps unfinished streams for the caller and wakes slot waiters" begin
+    # A stream that is not done keeps the connection open for the caller to fail,
+    # and a slot waiter wakes when the connection closes with its streams done.
+    conn, cleanup = _build_bare_h2_connection()
+    try
+        state = HT._try_register_stream_locked!(conn)::HT.H2StreamState
+        @test !HT._close_h2_if_streams_done!(conn)
+        @test !(@atomic conn.closed)
+        lock(() -> (state.stream_done = true), state.lock)
+        lock(() -> (conn.peer_max_concurrent_streams = 1), conn.state_lock)
+        slot_request = HT.Request("GET", "/"; host = "example.com", body = HT.EmptyBody(), content_length = 0)
+        waiter = errormonitor(Threads.@spawn try
+            HT._wait_for_stream_slot!(conn, slot_request)
+        catch err
+            err
+        end)
+        while !istaskdone(waiter) && lock(() -> isempty(conn.stream_condition.waitq), conn.state_lock)
+            yield()
+        end
+        @test HT._close_h2_if_streams_done!(conn)
+        @test fetch(waiter) isa HT.ProtocolError
+        @test HT._close_h2_if_streams_done!(conn)
     finally
         cleanup()
     end
@@ -3879,25 +4067,56 @@ end
 @testset "HTTP/2 client treats flow-control violations by the server as errors" begin
     status_block(enc) = HT.encode_header_block(enc, HT.HeaderField[HT.HeaderField(":status", "200", false)])
     # DATA past the stream's receive window: the stream fails (and is reset)
-    # instead of the read loop blocking until the body is read.
+    # instead of the read loop buffering what the client never allowed. The
+    # client advertises a 1000-byte stream window, and the first DATA frame
+    # already overruns it, so no credit can have gone back before it arrives.
+    # The whole payload counts, padding and its length octet included (RFC 9113
+    # §6.9.1): 995 + 5 + 1 is one byte too many, and 994 + 5 + 1 fits.
+    window = HT.HTTP2Settings(initial_window_size = 1_000)
+    for (nbytes, padding) in ((1_001, 0), (995, 5))
+        listener, address, server_task = _h2_serve_scripted_response() do conn, stream_id, enc
+            _write_frame_to_conn!(conn, HT.HeadersFrame(stream_id, false, true, status_block(enc)))
+            # The client may close as soon as it sees the overrun, so these writes can fail.
+            HTTP.@try_ignore begin
+                if padding == 0
+                    _write_frame_to_conn!(conn, HT.DataFrame(stream_id, false, fill(UInt8('z'), nbytes)))
+                else
+                    _write_padded_data_frame_to_conn!(conn, stream_id, fill(UInt8('z'), nbytes); padding)
+                end
+                _write_frame_to_conn!(conn, HT.DataFrame(stream_id, true, UInt8[]))
+            end
+            _drain_h2_conn_until_eof!(conn)
+        end
+        try
+            err = _h2_scripted_roundtrip_error(address, "/"; http2_settings = window)
+            @test err isa HT.ProtocolError
+            @test occursin("flow-control window", sprint(showerror, err))
+            _wait_task_h2!(server_task)
+        finally
+            HTTP.@try_ignore NC.close(listener)
+        end
+    end
     listener, address, server_task = _h2_serve_scripted_response() do conn, stream_id, enc
         _write_frame_to_conn!(conn, HT.HeadersFrame(stream_id, false, true, status_block(enc)))
-        io = IOBuffer()
-        for _ in 1:19
-            HT.write_frame!(io, HT.DataFrame(stream_id, false, fill(UInt8('z'), 16_000)))
-        end
-        HT.write_frame!(io, HT.DataFrame(stream_id, true, UInt8[]))
-        # The client may close as soon as it sees the overrun, so this write can fail.
-        HTTP.@try_ignore _write_all_h2_tcp!(conn, take!(io))
+        _write_padded_data_frame_to_conn!(conn, stream_id, fill(UInt8('z'), 994); padding = 5)
+        _write_frame_to_conn!(conn, HT.DataFrame(stream_id, true, UInt8[]))
         _drain_h2_conn_until_eof!(conn)
     end
     try
-        err = _h2_scripted_roundtrip_error(address, "/")
-        @test err isa HT.ProtocolError
-        @test occursin("flow-control window", sprint(showerror, err))
+        @test _h2_scripted_roundtrip_result(address, "/"; http2_settings = window) == fill(UInt8('z'), 994)
         _wait_task_h2!(server_task)
     finally
         HTTP.@try_ignore NC.close(listener)
+    end
+    # A server that waits for credit fits the same small window, however the
+    # reads and its DATA frames interleave.
+    payload = rand(MersenneTwister(0x1000), UInt8, 100_000)
+    server = HT.serve!(request -> HT.Response(200, payload), "127.0.0.1", 0; listenany = true)
+    try
+        @test _h2_scripted_roundtrip_result(HT.server_addr(server), "/"; http2_settings = window) == payload
+    finally
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
     end
 
     # A WINDOW_UPDATE that takes a window above 2^31-1, for the connection or
@@ -4035,5 +4254,81 @@ end
         close(client)
         HT.forceclose(server)
         wait(server)
+    end
+end
+
+@testset "HTTP/2 resend preserves the POST body when the next connection negotiates HTTP/1.1" begin
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    port = Int((NC.addr(listener)::NC.SocketAddrV4).port)
+    url = "https://127.0.0.1:$port/"
+    config(protocol) = TL.Config(verify_peer = false, cert_file = _TLS_CERT_PATH,
+                                 key_file = _TLS_KEY_PATH, alpn_protocols = [protocol])
+    # Only the first connection speaks HTTP/2. Read the POST to its end before
+    # rejecting it so its body cursor is exhausted when the client resends it.
+    h2 = Threads.@spawn begin
+        conn = TL.server(NC.accept(listener), config("h2"))
+        try
+            _read_exact_h2_tcp!(conn, length(HT._H2_PREFACE))
+            reader = HT._ConnReader(conn)
+            _write_frame_to_conn!(conn, HT.SettingsFrame(false, Pair{UInt16,UInt32}[]))
+            first = _read_next_headers_frame!(reader)
+            encoded = HT.encode_header_block(HT.Encoder(), HT.HeaderField[HT.HeaderField(":status", "200", false)])
+            _write_frame_to_conn!(conn, HT.HeadersFrame(first.stream_id, true, true, encoded))
+            flush(conn)
+            post = _read_next_headers_frame!(reader)
+            data = UInt8[]
+            while true
+                frame = HT.read_frame!(reader)
+                frame isa HT.DataFrame && frame.stream_id == post.stream_id || continue
+                append!(data, frame.data)
+                frame.end_stream && break
+            end
+            _write_frame_to_conn!(conn, HT.GoAwayFrame(first.stream_id, UInt32(0), UInt8[]))
+            flush(conn)
+            String(data)
+        finally
+            HTTP.@try_ignore TL.close(conn)
+        end
+    end
+    client = HT.Client(transport = HT.Transport(tls_config = TL.Config(verify_peer = false, server_name = "localhost")),
+                       prefer_http2 = true)
+    server = nothing
+    try
+        opts = (; client, protocol = :auto, retry = false, request_timeout = 30)
+        @test HT.request("GET", url; opts...).proto_major == 2
+        server = HT.serve!(TL.Listener(listener, config("http/1.1"))) do request
+            HT.Response(200, String(request.body))
+        end
+        response = HT.request("POST", url, Pair{String,String}[], "ping"; opts...)
+        @test fetch(h2) == "ping"
+        @test response.proto_major == 1
+        @test String(response.body) == "ping"
+    finally
+        close(client)
+        if server === nothing
+            HTTP.@try_ignore NC.close(listener)
+        else
+            HT.forceclose(server)
+            wait(server)
+        end
+        HTTP.@try_ignore wait(h2)
+    end
+end
+
+@testset "Canceling before HTTP/2 stream registration returns the reserved slot" begin
+    conn, cleanup = _build_bare_h2_connection()
+    try
+        conn.peer_max_concurrent_streams = 1
+        request = HT.Request("GET", "/"; host = conn.address)
+        @test HT._try_claim_h2_pending_slot!(conn)
+        HT.cancel!(HT.get_request_context(request))
+        @test_throws HT.CanceledError HT._h2_roundtrip_incoming!(
+            conn, request; pending_slot_claimed = true, pooled = true,
+        )
+        @test conn.pending_stream_count == 0
+        @test HT._try_claim_h2_pending_slot!(conn)
+        HT._release_h2_pending_slot!(conn)
+    finally
+        cleanup()
     end
 end

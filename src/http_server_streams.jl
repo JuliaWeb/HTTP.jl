@@ -88,12 +88,12 @@ function _write_server_stream_bytes!(stream::Stream, bytes::AbstractVector{UInt8
     return nothing
 end
 
-# Only the body is suppressed: a HEAD response sends the Content-Length a GET
-# would get (RFC 9110 §9.3.2), as `serve!` does, and a 304 keeps an explicitly
-# provided one. 1xx and 204 responses send none.
+# Only the body is suppressed: a HEAD response gets the Content-Length that
+# `serve!` sends for HEAD, and a 304 keeps an explicitly provided one. 1xx and
+# 204 responses send none.
 function _suppressed_body_content_length!(headers::Headers, response::Response)::Nothing
     if _body_allowed_for_status(response.status)
-        response.content_length >= 0 && setheader(headers, "Content-Length", string(response.content_length))
+        _set_head_response_content_length!(headers, response)
     else
         _content_length_allowed_for_status(response.status) || removeheader(headers, "Content-Length")
     end

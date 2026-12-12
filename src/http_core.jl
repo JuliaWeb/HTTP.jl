@@ -397,6 +397,261 @@ function _wrap_server_listen_error(err, address::AbstractString)
     return err
 end
 
+# Deadline-bounded waits. `wait` on a `Threads.Condition` or `Threads.Event` has
+# no timeout, so a wait that must also end at a deadline registers it with a
+# `_DeadlineWatch`, which notifies the condition once the deadline passes.
+
+const _DeadlineWaitable = Union{Threads.Condition,Threads.Event}
+
+"""
+    _DeadlineWatch()
+
+Ends the waits of one owner (an HTTP/2 client or server connection, a connection
+pool) on `Threads.Condition`s and `Threads.Event`s at their deadlines.
+
+`_wait_until!` registers the condition and its absolute `time_ns()` deadline
+here before it blocks and removes the registration once it wakes. While
+registrations exist, one watcher task sleeps on a Reseau poller timer armed for
+the earliest deadline. When the timer fires, the watcher removes each
+registration whose deadline has passed and notifies its condition (every waiter
+on it), then re-arms the timer for the earliest deadline left, or ends when none
+is left. A woken waiter rechecks its state and deadline, as after any `notify`.
+
+The owner calls `_close_deadline_watch!` when it closes, which wakes every
+registered wait and ends the watcher. A wait that starts afterward is timed like
+any other: it starts a new watcher, which ends with that wait.
+"""
+mutable struct _DeadlineWatch
+    const lock::ReentrantLock
+    # Registered waits, matched by index. Guarded by `lock`.
+    const conds::Vector{_DeadlineWaitable}
+    const deadlines::Vector{Int64}
+    # The running watcher's timer (`nothing` when no watcher runs) and the
+    # deadline it is armed for. Guarded by `lock`.
+    timer::Union{Nothing,IOPoll.TimerState}
+    armed_ns::Int64
+    # Set by `_close_deadline_watch!` for the running watcher, which wakes every
+    # registration at its next wake and clears it. Guarded by `lock`.
+    wake_all::Bool
+end
+
+_DeadlineWatch() = _DeadlineWatch(ReentrantLock(), _DeadlineWaitable[], Int64[], nothing, Int64(0), false)
+
+"""
+    _wait_until!(watch, cond, deadline_ns)
+
+Wait on `cond` until it is notified or `deadline_ns` passes. `deadline_ns` is an
+absolute `time_ns()` value, and `0` waits without a deadline. As with `wait`,
+callers hold the lock of a `Threads.Condition`, and afterward recheck their state
+and whether the deadline has passed.
+
+A stopped Reseau poller leaves the wait without a deadline. The poller stops
+only with its sockets, so the waits on their conditions end once those fail.
+"""
+function _wait_until!(watch::_DeadlineWatch, cond::_DeadlineWaitable, deadline_ns::Int64)::Nothing
+    if deadline_ns == 0 || !_watch_deadline!(watch, cond, deadline_ns)
+        wait(cond)
+        return nothing
+    end
+    try
+        wait(cond)
+    finally
+        _unwatch_deadline!(watch, cond, deadline_ns)
+    end
+    return nothing
+end
+
+# Registers a wait on `cond` that must end by `deadline_ns`, starting a watcher
+# or arming its timer earlier if needed. Returns `false`, registering nothing,
+# when the Reseau poller has stopped.
+function _watch_deadline!(watch::_DeadlineWatch, cond::_DeadlineWaitable, deadline_ns::Int64)::Bool
+    lock(watch.lock)
+    try
+        timer = watch.timer
+        if timer === nothing
+            new_timer = IOPoll.TimerState()
+            IOPoll.schedule_timer!(new_timer, deadline_ns) || return false
+            watch.timer = new_timer
+            watch.armed_ns = deadline_ns
+            _start_deadline_watcher!(watch, new_timer)
+        elseif deadline_ns < watch.armed_ns
+            IOPoll.schedule_timer!(timer::IOPoll.TimerState, deadline_ns) || return false
+            watch.armed_ns = deadline_ns
+        end
+        push!(watch.conds, cond)
+        push!(watch.deadlines, deadline_ns)
+        return true
+    finally
+        unlock(watch.lock)
+    end
+end
+
+# Removes one registration of `cond` at `deadline_ns`, unless the watcher
+# already removed it.
+function _unwatch_deadline!(watch::_DeadlineWatch, cond::_DeadlineWaitable, deadline_ns::Int64)::Nothing
+    lock(watch.lock)
+    try
+        conds = watch.conds
+        deadlines = watch.deadlines
+        for i in eachindex(conds)
+            if deadlines[i] == deadline_ns && conds[i] === cond
+                _remove_deadline_entry!(watch, i)
+                break
+            end
+        end
+    finally
+        unlock(watch.lock)
+    end
+    return nothing
+end
+
+# Order does not matter, so the last entry fills the gap. Callers hold `watch.lock`.
+function _remove_deadline_entry!(watch::_DeadlineWatch, i::Int)::Nothing
+    last = length(watch.conds)
+    if i != last
+        watch.conds[i] = watch.conds[last]
+        watch.deadlines[i] = watch.deadlines[last]
+    end
+    pop!(watch.conds)
+    pop!(watch.deadlines)
+    return nothing
+end
+
+"""
+    _close_deadline_watch!(watch)
+
+Wake every wait registered with `watch` and end its watcher. Owners call it when
+they close: the woken waiters recheck their state and find the owner closed. It
+does not stop `watch` from timing waits that start later, so a wait that begins
+on a closed owner still ends at its deadline.
+"""
+function _close_deadline_watch!(watch::_DeadlineWatch)::Nothing
+    timer = nothing
+    lock(watch.lock)
+    try
+        timer = watch.timer
+        # Without a watcher there are no registrations to wake.
+        timer === nothing && return nothing
+        watch.wake_all = true
+    finally
+        unlock(watch.lock)
+    end
+    # Firing the timer now wakes the watcher. When the poller has stopped, it
+    # already closed the timer, which also wakes the watcher.
+    IOPoll.schedule_timer!(timer::IOPoll.TimerState, Int64(time_ns()))
+    return nothing
+end
+
+function _start_deadline_watcher!(watch::_DeadlineWatch, timer::IOPoll.TimerState)::Nothing
+    Threads.@spawn _run_deadline_watcher!(watch, timer)
+    return nothing
+end
+
+# The watcher task. Each time `timer` fires it wakes the registrations whose
+# deadline has passed, and it ends once none is left. If it fails, it wakes
+# every registration before it ends, so no wait is left without its deadline:
+# the woken waiters recheck, and those that wait again start a new watcher.
+function _run_deadline_watcher!(watch::_DeadlineWatch, timer::IOPoll.TimerState)::Nothing
+    due = _DeadlineWaitable[]
+    try
+        while _wake_due_deadline_waits!(watch, timer, due)
+        end
+    catch
+        _abandon_deadline_watcher!(watch, timer, due)
+    end
+    return nothing
+end
+
+# One round of the watcher: wait for `timer`, then notify the registrations
+# whose deadline has passed, or all of them when `watch.wake_all` is set or the
+# poller stopped (which closes `timer`). Returns whether registrations are left,
+# with `timer` re-armed for the earliest; otherwise `watch` has no watcher.
+function _wake_due_deadline_waits!(watch::_DeadlineWatch, timer::IOPoll.TimerState, due::Vector{_DeadlineWaitable})::Bool
+    wake_all = !IOPoll.waittimer(timer)
+    now_ns = Int64(time_ns())
+    running = true
+    lock(watch.lock)
+    try
+        conds = watch.conds
+        deadlines = watch.deadlines
+        wake_all |= watch.wake_all
+        watch.wake_all = false
+        next_ns = typemax(Int64)
+        i = 1
+        while i <= length(conds)
+            if wake_all || deadlines[i] <= now_ns
+                push!(due, conds[i])
+                _remove_deadline_entry!(watch, i)
+            else
+                next_ns = min(next_ns, deadlines[i])
+                i += 1
+            end
+        end
+        if !isempty(conds) && !IOPoll.schedule_timer!(timer, next_ns)
+            # The poller stopped after this timer fired.
+            append!(due, conds)
+            empty!(conds)
+            empty!(deadlines)
+        end
+        if isempty(conds)
+            running = false
+            watch.timer = nothing
+            watch.armed_ns = Int64(0)
+        else
+            watch.armed_ns = next_ns
+        end
+    finally
+        unlock(watch.lock)
+    end
+    for cond in due
+        _notify_deadline_waiter!(cond)
+    end
+    empty!(due)
+    return running
+end
+
+# The watcher that owns `timer` failed. Drop every registration and notify its
+# condition, along with the ones in `due` that the failed round had not
+# notified yet, and leave `watch` without a watcher.
+function _abandon_deadline_watcher!(watch::_DeadlineWatch, timer::IOPoll.TimerState, due::Vector{_DeadlineWaitable})::Nothing
+    lock(watch.lock)
+    try
+        append!(due, watch.conds)
+        empty!(watch.conds)
+        empty!(watch.deadlines)
+        if watch.timer === timer
+            watch.timer = nothing
+            watch.armed_ns = Int64(0)
+            watch.wake_all = false
+        end
+    finally
+        unlock(watch.lock)
+    end
+    for cond in due
+        try
+            _notify_deadline_waiter!(cond)
+        catch
+        end
+    end
+    empty!(due)
+    return nothing
+end
+
+function _notify_deadline_waiter!(cond::Threads.Condition)::Nothing
+    lock(cond)
+    try
+        notify(cond; all=true)
+    finally
+        unlock(cond)
+    end
+    return nothing
+end
+
+function _notify_deadline_waiter!(event::Threads.Event)::Nothing
+    notify(event)
+    return nothing
+end
+
 """An empty `Vector{UInt8}` to pass as a body that has no bytes. It is shared, so do not modify it."""
 const nobody = UInt8[]
 const _BASE64_ALPHABET = codeunits("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")

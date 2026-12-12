@@ -11,6 +11,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A response without `Content-Length` or chunking, such as one to an HTTP/1.0
   request, whose body fails partway now ends with a connection reset instead
   of a clean close, so the client sees it is incomplete (RFC 9112 §8). ([#1579])
+- When a reused HTTP/2 connection fails, the client tries a fresh connection
+  once even with `retry = false` if the stream never opened or the server
+  rejected it with `GOAWAY`. If the connection drops before a response and the
+  server may have processed the request, only idempotent methods qualify.
+  Once a stream opens, resending requires a replayable body. ([#1590])
+- A `HEAD` response whose handler returns an empty body no longer claims
+  `Content-Length: 0`. The handler's own `Content-Length` header is kept, and
+  without one the response has no `Content-Length` (RFC 9110 §8.6). A handler
+  that returns the full `GET` body still gets that body's length. This applies
+  to `serve!` and `streamhandler`, over HTTP/1 and HTTP/2. ([#1581])
+- An HTTP/1 request with a body no longer waits about 1.3 ms before its
+  response is read. The client polled every millisecond for its upload task to
+  write the request head; it now writes the head itself, and only the body is
+  written by the upload task. A request with `Expect: 100-continue` also sends
+  its body as soon as `100 Continue` arrives, instead of up to a millisecond
+  later. ([#1582])
+- An HTTP/2 request with a timeout (`request_timeout`, `read_idle_timeout`,
+  `response_header_timeout`, or `write_idle_timeout`) no longer waits up to a
+  millisecond extra each time it waits for its response headers, a body chunk,
+  or flow-control credit: a small request took about 1.2 ms instead of 0.1 ms,
+  and a 1 MiB transfer 20 to 40 ms instead of 2 to 4 ms. These waits polled every
+  millisecond and now wake as soon as the data arrives. The same holds for an
+  HTTP/2 server's response writes with `write_timeout`, and for an HTTP/1
+  request with a timeout that waits for a connection at `max_conns_per_host`.
+  ([#1588])
+- An HTTP/2 request that starts at the moment its connection closes after the
+  server stops sending no longer waits forever for a response. The request could
+  open its stream after the connection had checked that all streams were done
+  and before it was marked closed, so nothing ever ended that stream. Such a
+  request now fails at once with `HTTP/2 connection is closed`. ([#1588])
+- The HTTP/2 client checks response DATA against the stream receive window it
+  advertised. It failed a stream only once more than 256 KiB of the body sat
+  unread, so a server that overran the window (65535 bytes by default) by less
+  was accepted, and whether an overrun was caught depended on how fast the body
+  was read. DATA padding counts against the window too (RFC 9113 §6.9.1), and a
+  stream buffers at most its window. ([#1589])
+- An HTTP/2 request whose timeout passes while it waits to write its headers or
+  a body chunk no longer closes the connection under every other request on
+  it. The write failed at once, and the client treated that like a frame cut
+  short; other responses failed with `HTTP/2 write failed (caused by: i/o
+  timeout)` or `HTTP/2 connection is closed`. Now only the late request fails,
+  with its timeout, and send window it reserved goes back. ([#1591])
+- Closing a WebSocket no longer takes about 50 ms when the peer answers the
+  close frame at once. `close` checked for the answer every 50 ms; it now wakes
+  as soon as the answer arrives, and still gives up after 5 s. This applies to
+  clients and to server handlers. ([#1593])
+- `cancel!` ends an HTTP/1 request that is waiting for a connection at
+  `max_conns_per_host` at once, with its `CanceledError`. Before, the request
+  kept waiting until a connection freed up or its deadline passed. ([#1592])
 
 ## [v2.17.1] - 2026-12-01
 
@@ -1921,4 +1970,12 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1578]: https://github.com/JuliaWeb/HTTP.jl/issues/1578
 [#1579]: https://github.com/JuliaWeb/HTTP.jl/issues/1579
 [#1580]: https://github.com/JuliaWeb/HTTP.jl/issues/1580
+[#1581]: https://github.com/JuliaWeb/HTTP.jl/issues/1581
+[#1582]: https://github.com/JuliaWeb/HTTP.jl/issues/1582
 [#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
+[#1588]: https://github.com/JuliaWeb/HTTP.jl/issues/1588
+[#1590]: https://github.com/JuliaWeb/HTTP.jl/issues/1590
+[#1589]: https://github.com/JuliaWeb/HTTP.jl/issues/1589
+[#1591]: https://github.com/JuliaWeb/HTTP.jl/issues/1591
+[#1593]: https://github.com/JuliaWeb/HTTP.jl/issues/1593
+[#1592]: https://github.com/JuliaWeb/HTTP.jl/issues/1592

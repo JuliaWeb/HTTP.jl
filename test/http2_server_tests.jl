@@ -1182,6 +1182,29 @@ end
     @test isempty(logger.logs)
 end
 
+@testset "HTTP/2 HEAD responses send only the GET body's Content-Length" for start in (HT.serve!, (h, args...; kw...) -> HT.listen!(HT.streamhandler(h), args...; kw...))
+    # As over HTTP/1: an empty HEAD body says nothing about the GET body (#1581).
+    server = start("127.0.0.1", 0; listenany = true) do request
+        head = request.method == "HEAD"
+        request.target == "/explicit" && return HT.Response(200, ["Content-Length" => "5"], head ? UInt8[] : Vector{UInt8}("hello"))
+        return HT.Response(200, head ? "" : "hello")
+    end
+    address = HT.server_addr(server)
+    conn = HT.connect_h2!(address; secure = false)
+    try
+        for (target, expected) in (("/explicit", "5"), ("/empty", nothing))
+            head_req = HT.Request("HEAD", target; host = address, body = HT.EmptyBody(), content_length = 0, proto_major = 2, proto_minor = 0)
+            head_res = HT.h2_roundtrip!(conn, head_req)
+            @test head_res.status == 200
+            @test (HT.hasheader(head_res.headers, "Content-Length") ? HT.header(head_res.headers, "Content-Length") : nothing) == expected
+            @test isempty(_read_all_h2_server(head_res.body))
+        end
+    finally
+        close(conn)
+        close(server)
+    end
+end
+
 @testset "HTTP/2 server stream handlers flush DATA before handler return" begin
     first_written = Channel{Nothing}(1)
     release = Channel{Nothing}(1)
@@ -2457,20 +2480,41 @@ end
     end
     @test_throws Reseau.IOPoll.DeadlineExceededError HT._reserve_h2_send_window!(send_state, UInt32(1), 1, Int64(1))
 
-    waited = Int64[]
+    # A clock still before the deadline makes the writer wait; the deadline watch
+    # alone wakes it, since nothing else notifies the condition.
     lock(send_state.state_lock)
     try
-        HT._wait_h2_send_window_locked!(
-            send_state,
-            Int64(10);
-            clock_ns = () -> Int64(4),
-            wait_ns = ns -> push!(waited, ns),
-        )
+        HT._wait_h2_send_window_locked!(send_state, Int64(10); clock_ns = () -> Int64(4))
         @test send_state.conn_send_window == 0
     finally
         unlock(send_state.state_lock)
     end
-    @test waited == Int64[6]
+    @test isempty(send_state.deadline_watch.conds)
+
+    # A writer with a deadline far away waits on the condition and wakes for credit.
+    watch = send_state.deadline_watch
+    task = errormonitor(Threads.@spawn HT._reserve_h2_send_window!(send_state, UInt32(1), 100, typemax(Int64)))
+    while !istaskdone(task) && lock(() -> isempty(watch.conds), watch.lock)
+        yield()
+    end
+    @test lock(() -> watch.deadlines == [typemax(Int64)], watch.lock)
+    # The writer registers while it holds `state_lock` and releases it by parking.
+    @test lock(() -> !isempty(send_state.window_condition.waitq), send_state.state_lock)
+    lock(send_state.state_lock)
+    try
+        send_state.conn_send_window = Int64(30)
+        notify(send_state.window_condition; all = true)
+    finally
+        unlock(send_state.state_lock)
+    end
+    @test fetch(task) == 30
+    @test isempty(send_state.deadline_watch.conds)
+    HT._fail_h2_send_window_state!(send_state)
+    # Closing the connection's send state wakes the watcher, which ends once it finds no registration.
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
 end
 
 @testset "HTTP/2 server writes ignore a write deadline left on the connection" begin
