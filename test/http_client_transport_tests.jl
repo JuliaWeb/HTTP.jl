@@ -180,6 +180,63 @@ end
     @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
 end
 
+@testset "cancel! ends an HTTP/1 request waiting for a pooled connection" begin
+    # At max_conns_per_host a request waits for a connection to free up.
+    # `cancel!` must end that wait at once with the request's CanceledError.
+    listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    address = ND.join_host_port("127.0.0.1", Int((NC.addr(listener)::NC.SocketAddrV4).port))
+    accepted = Channel{NC.Conn}(1)
+    server_task = errormonitor(Threads.@spawn put!(accepted, NC.accept(listener)))
+    transport = HT.Transport(max_conns_per_host = 1)
+    plan = HT._proxy_plan(transport.proxy, false, address)
+    held = nothing
+    server_conn = nothing
+    try
+        held = HT._acquire_conn!(transport, plan, address, false, nothing)
+        server_conn = take!(accepted)
+        request = HT.Request("GET", "/waits"; host = address)
+        ctx = HT.get_request_context(request)
+        task = Threads.@spawn try
+            HT.roundtrip!(transport, address, request)
+        catch err
+            err
+        finally
+            lock(() -> notify(transport.waiter_condition), transport.lock)
+        end
+        @test _wait_for_transport_waiter_or_task!(transport, plan.pool_key, task)
+        HT.cancel!(ctx; message = "user gave up")
+        # The request leaves the queue before `cancel!` returns, so the
+        # connection freed below goes to no one.
+        @test lock(() -> !haskey(transport.waiters, plan.pool_key), transport.lock)
+        HT._close_owned_conn!(transport, held::HT.Conn)
+        held = nothing
+        err = fetch(task)
+        @test err isa HT.CanceledError
+        @test err isa HT.CanceledError && err.message == "user gave up"
+        @test lock(() -> HT._conn_slots_locked(transport, plan.pool_key) == 0, transport.lock)
+        @test isempty(ctx.cancel_callbacks)
+
+        # A context canceled before the wait fails it at once; a waiter already
+        # handed a slot to dial keeps it.
+        ctx = HT.RequestContext()
+        HT.cancel!(ctx; message = "already canceled")
+        waiter = HT._ConnWaiter(plan.pool_key)
+        lock(() -> HT._enqueue_waiter_locked!(transport, waiter), transport.lock)
+        @test_throws HT.CanceledError("already canceled") HT._wait_for_conn!(transport, waiter, Int64(0), ctx)
+        @test lock(() -> !haskey(transport.waiters, plan.pool_key), transport.lock)
+        waiter = HT._ConnWaiter(plan.pool_key)
+        @atomic :release waiter.state = HT._CONN_WAITER_DIAL
+        @test HT._wait_for_conn!(transport, waiter, Int64(0), ctx) === :dial
+        @test isempty(ctx.cancel_callbacks)
+        _wait_task!(server_task)
+    finally
+        held === nothing || HT._close_owned_conn!(transport, held::HT.Conn)
+        server_conn === nothing || HTTP.@try_ignore NC.close(server_conn::NC.Conn)
+        close(transport)
+        HTTP.@try_ignore NC.close(listener)
+    end
+end
+
 @testset "HTTP client transport handles duplicate concurrent requests" begin
     listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
     laddr = NC.addr(listener)::NC.SocketAddrV4

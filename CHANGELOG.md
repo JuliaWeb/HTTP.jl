@@ -54,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   close frame at once. `close` checked for the answer every 50 ms; it now wakes
   as soon as the answer arrives, and still gives up after 5 s. This applies to
   clients and to server handlers. ([#1593])
+- `cancel!` ends an HTTP/1 request that is waiting for a connection at
+  `max_conns_per_host` at once, with its `CanceledError`. Before, the request
+  kept waiting until a connection freed up or its deadline passed. ([#1592])
 
 ## [v2.17.1] - 2026-12-01
 
@@ -1971,3 +1974,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1589]: https://github.com/JuliaWeb/HTTP.jl/issues/1589
 [#1591]: https://github.com/JuliaWeb/HTTP.jl/issues/1591
 [#1593]: https://github.com/JuliaWeb/HTTP.jl/issues/1593
+[#1592]: https://github.com/JuliaWeb/HTTP.jl/issues/1592
