@@ -1839,6 +1839,16 @@ end
     data = rand(UInt8, n)
     buffer_body(io, declared) = HT._buffer_server_request(
         HT.Request("POST", "/"; body = HT.FixedLengthBody(io, declared), content_length = declared), 64n)
+    small = data[1:64]
+    @test buffer_body(IOBuffer(small), 64).body.data == small
+    # A small fixed-length request needs no 16 KiB scratch buffer.
+    @test minimum(@allocated(buffer_body(IOBuffer(small), 64)) for _ in 1:3) < 16 * 1024
+    @test_throws HT.ParseError buffer_body(IOBuffer(small), 65)
+    for len in (64 * 1024, 64 * 1024 + 1)
+        io = IOBuffer(data)
+        @test buffer_body(io, len).body.data == data[1:len]
+        @test position(io) == len
+    end
     @test buffer_body(IOBuffer(data), n).body.data == data
     # Doubling up to the declared length costs under twice the body.
     @test minimum(@allocated(buffer_body(IOBuffer(data), n)) for _ in 1:3) < 5n ÷ 2

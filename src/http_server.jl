@@ -930,6 +930,13 @@ function _read_all_server_request_body(body::AbstractBody, max_body_bytes::Integ
     # starts at 64 KiB at most and doubles as it fills, never past a declared
     # Content-Length.
     out = Vector{UInt8}(undef, content_length > 0 ? Int(min(content_length, 64 * 1024)) : 0)
+    # FixedLengthBody reads exactly the remaining bytes or reports truncation.
+    # A small HTTP/1 request can go straight into its final buffer.
+    if body isa FixedLengthBody && body.remaining <= length(out)
+        n = body_read!(body, out)
+        _check_server_body_size!(Int64(n), limit)
+        return resize!(out, n)
+    end
     buf = Vector{UInt8}(undef, 16 * 1024)
     received = 0
     while true
