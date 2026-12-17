@@ -76,29 +76,48 @@ end
     responses = [HTTP.Response(200, body) for body in bodies]
     for _ in 1:2, response in responses
         io = ResponseWriteProbe()
-        head, chunked, trailers, allows_body = HTTP._response_head(response, false)
-        HTTP._write_response_parts!(io, head, response, chunked, trailers, allows_body, buffer)
+        head, chunked, trailers, allows_body = HTTP._response_head(response, false, false, buffer)
+        HTTP._write_response_parts!(io, head, response, chunked, trailers, allows_body)
+        buffer = HTTP._next_response_buffer(head)
+        @test buffer === head
         n = response.content_length
         @test String(take!(io.bytes)) == "HTTP/1.1 200 OK\r\nContent-Length: $n\r\n\r\n" * "x"^n
         @test io.writes == (n <= 4096 ? 1 : 2)
         @test response.body == fill(UInt8('x'), n)
     end
-    saved_buffer = copy(buffer)
-    saved_pointer = pointer(buffer)
     large = HTTP.Response(200, "body"; headers=["X-Large" => "a"^16384])
     io = ResponseWriteProbe()
-    head, chunked, trailers, allows_body = HTTP._response_head(large, false)
+    head, chunked, trailers, allows_body = HTTP._response_head(large, false, false, buffer)
     expected = vcat(head, codeunits("body"))
-    HTTP._write_response_parts!(io, head, large, chunked, trailers, allows_body, buffer)
+    HTTP._write_response_parts!(io, head, large, chunked, trailers, allows_body)
     @test take!(io.bytes) == expected
     @test io.writes == 1
-    @test buffer == saved_buffer
-    @test pointer(buffer) == saved_pointer
+    buffer = HTTP._next_response_buffer(head)
+    @test isempty(buffer)
+    @test buffer !== head
+    @test length(HTTP._next_response_buffer(zeros(UInt8, 8192))) == 8192
+    @test isempty(HTTP._next_response_buffer(zeros(UInt8, 8193)))
     response = HTTP.Response(200, "body")
-    head, chunked, trailers, allows_body = HTTP._response_head(response, false)
+    head, chunked, trailers, allows_body = HTTP._response_head(response, false, false, buffer)
     @test_throws HTTP.ProtocolError HTTP._write_response_parts!(
-        ResponseWriteProbe(short=true), head, response, chunked, trailers, allows_body, buffer,
+        ResponseWriteProbe(short=true), head, response, chunked, trailers, allows_body,
     )
+end
+
+@testset "HTTP/1 reuses response storage across framing changes" begin
+    buffer = fill(UInt8('x'), 2048)
+    for (response, is_head) in [
+            (HTTP.Response(200, "payload"; headers=["X-Test" => "first"]), false),
+            (HTTP.Response(204), false),
+            (HTTP.Response(200, "payload"; headers=["X-Test" => "last"]), true)]
+        io = ResponseWriteProbe()
+        head, chunked, trailers, allowed = HTTP._response_head(response, is_head, false, buffer)
+        HTTP._write_response_parts!(io, head, response, chunked, trailers, allowed)
+        buffer = HTTP._next_response_buffer(head)
+        expected = IOBuffer()
+        HTTP._write_response!(expected, response, is_head)
+        @test take!(io.bytes) == take!(expected)
+    end
 end
 
 @testset "HTTP serve sends reusable responses over TCP and TLS" begin

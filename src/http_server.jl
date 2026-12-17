@@ -1412,7 +1412,7 @@ function _serve_h1_conn!(server::Server, tracked::_ServerConn, reader_source, he
                 # already sent (#1333) or one with an invalid header, gets 500.
                 peer_http10 = handler_request.proto_minor == UInt8(0)
                 head, use_chunked, trailer_values, allows_body = try
-                    _response_head(response_obj, _is_head_request(handler_request), peer_http10)
+                    _response_head(response_obj, _is_head_request(handler_request), peer_http10, write_buffer)
                 catch err
                     _log_handler_error(err, catch_backtrace(), request, tracked.conn)
                     _close_response_body!(response_obj)
@@ -1421,7 +1421,8 @@ function _serve_h1_conn!(server::Server, tracked::_ServerConn, reader_source, he
                 end
                 _set_write_deadline!(server, tracked.conn)
                 try
-                    _write_response_parts!(tracked.conn, head, response_obj, use_chunked, trailer_values, allows_body, write_buffer)
+                    _write_response_parts!(tracked.conn, head, response_obj, use_chunked, trailer_values, allows_body)
+                    write_buffer = _next_response_buffer(head)
                 catch err
                     # The head may be out, so close the connection and leave the
                     # body unfinished; reset it when the body is close-delimited.
