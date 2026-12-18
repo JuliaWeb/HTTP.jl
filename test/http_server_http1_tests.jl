@@ -1844,6 +1844,8 @@ end
     # A small fixed-length request needs no 16 KiB scratch buffer.
     @test minimum(@allocated(buffer_body(IOBuffer(small), 64)) for _ in 1:3) < 16 * 1024
     @test_throws HT.ParseError buffer_body(IOBuffer(small), 65)
+    # The reader applies the size limit itself, whatever its caller checked.
+    @test_throws HT.ProtocolError HT._read_all_server_request_body(HT.FixedLengthBody(IOBuffer(small), 64), 63, Int64(64))
     for len in (64 * 1024, 64 * 1024 + 1)
         io = IOBuffer(data)
         @test buffer_body(io, len).body.data == data[1:len]
