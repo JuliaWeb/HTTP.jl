@@ -923,16 +923,15 @@ end
 const _FIXED_BODY_COALESCE_BYTES = 4096
 const _RESPONSE_WRITE_BUFFER_BYTES = 2 * _FIXED_BODY_COALESCE_BYTES
 
-function _write_response_parts!(io::IO, head::Vector{UInt8}, response::Response, use_chunked::Bool, trailer_values::Headers, allows_body::Bool, buffer::Vector{UInt8}=head)::Nothing
+# The storage a connection keeps for its next response head: the bytes it just
+# sent, or an empty vector when they exceed `_RESPONSE_WRITE_BUFFER_BYTES`, so
+# that one large response does not leave a large buffer on an idle connection.
+_next_response_buffer(head::Vector{UInt8}) = length(head) <= _RESPONSE_WRITE_BUFFER_BYTES ? head : UInt8[]
+
+function _write_response_parts!(io::IO, head::Vector{UInt8}, response::Response, use_chunked::Bool, trailer_values::Headers, allows_body::Bool)::Nothing
     body = response.body
     if allows_body && !use_chunked && 0 < response.content_length <= _FIXED_BODY_COALESCE_BYTES &&
        body isa Union{AbstractString,AbstractVector{UInt8}}
-        # Large response heads must not enlarge a connection's retained buffer.
-        if buffer !== head && length(head) + response.content_length <= _RESPONSE_WRITE_BUFFER_BYTES
-            empty!(buffer)
-            append!(buffer, head)
-            head = buffer
-        end
         append!(head, body isa AbstractString ? codeunits(body) : body)
         write(io, head) == length(head) || throw(ProtocolError("transport short write"))
         return nothing
@@ -947,7 +946,13 @@ end
 # written, for a response that cannot be sent. For an HTTP/1.0 peer
 # (`peer_http10`), a body that would be chunked is instead ended by closing the
 # connection (RFC 9112 §6.1).
-function _response_head(response::Response, response_to_head::Bool, peer_http10::Bool=false)::Tuple{Vector{UInt8},Bool,Headers,Bool}
+#
+# The head is written into the memory of `buffer`, replacing its contents, and
+# the returned vector takes over that memory, or new memory when the head did
+# not fit. The caller must not use `buffer` again; to reuse the memory for the
+# next head, pass the returned vector.
+function _response_head(response::Response, response_to_head::Bool, peer_http10::Bool=false,
+                        buffer::Vector{UInt8}=UInt8[])::Tuple{Vector{UInt8},Bool,Headers,Bool}
     headers = copy(response.headers)
     response_close = response.close || _should_close_connection(headers, response.proto_major, response.proto_minor)
     response_close && setheader(headers, "Connection", "close")
@@ -988,7 +993,7 @@ function _response_head(response::Response, response_to_head::Bool, peer_http10:
     # buffer so that it reaches the transport in one write. The transport's
     # `write` does not buffer internally, so printing the head field by field
     # costs a write syscall per argument (~20 per typical response).
-    head_buf = IOBuffer()
+    head_buf = IOBuffer(buffer; write=true, truncate=true)
     _append_status_line!(head_buf, response)
     _append_headers!(head_buf, headers)
     print(head_buf, "\r\n")

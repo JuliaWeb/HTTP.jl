@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The HTTP/1 server now writes each response head directly into the buffer
+  its connection keeps for small responses, instead of building the head in a
+  new buffer and copying it. After the first response on a connection, a
+  response with a 1 KiB head allocates about 2.4 KiB less on Julia 1.13, and
+  one with a 70-byte head about 300 bytes less. The bytes sent are unchanged.
+  ([#1597])
+
 ### Fixed
 - A response without `Content-Length` or chunking, such as one to an HTTP/1.0
   request, whose body fails partway now ends with a connection reset instead
@@ -1979,3 +1987,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1591]: https://github.com/JuliaWeb/HTTP.jl/issues/1591
 [#1593]: https://github.com/JuliaWeb/HTTP.jl/issues/1593
 [#1592]: https://github.com/JuliaWeb/HTTP.jl/issues/1592
+[#1597]: https://github.com/JuliaWeb/HTTP.jl/issues/1597
