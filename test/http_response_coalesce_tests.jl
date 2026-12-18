@@ -74,10 +74,13 @@ end
     buffer = UInt8[]
     bodies = [fill(UInt8('x'), n) for n in (2, 1024, 4096, 16, 0, 4097, 2)]
     responses = [HTTP.Response(200, body) for body in bodies]
-    for _ in 1:2, response in responses
+    for pass in 1:2, response in responses
         io = ResponseWriteProbe()
+        storage = pointer(buffer)
         head, chunked, trailers, allows_body = HTTP._response_head(response, false, false, buffer)
         HTTP._write_response_parts!(io, head, response, chunked, trailers, allows_body)
+        # The first pass grows the storage to fit the largest of these responses.
+        pass == 2 && @test pointer(head) == storage
         buffer = HTTP._next_response_buffer(head)
         @test buffer === head
         n = response.content_length

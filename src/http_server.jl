@@ -1289,6 +1289,8 @@ end
 
 function _serve_h1_conn!(server::Server, tracked::_ServerConn, reader_source, header_deadline_armed::Bool=false)::Nothing
     reader = _ConnReader(reader_source)
+    # Memory for response heads. Each response is built in it and hands back
+    # what to keep for the next one (`_next_response_buffer`).
     write_buffer = UInt8[]
     try
         while true
