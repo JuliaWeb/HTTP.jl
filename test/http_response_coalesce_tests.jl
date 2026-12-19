@@ -15,14 +15,14 @@ end
 Base.write(io::ResponseWriteProbe, b::UInt8) = unsafe_write(io, Ref(b), UInt(1))
 
 @testset "HTTP/1 reusable response bodies share the head write" begin
-    for n in (0, 2, 4096, 4097, 131072), as_string in (false, true)
+    for n in (0, 2, 4096, 16384, 16385, 131072), as_string in (false, true)
         body = as_string ? "x"^n : fill(UInt8('x'), n)
         response = HTTP.Response(200, body)
         io = ResponseWriteProbe()
         HTTP.write_response!(io, response)
         expected = "HTTP/1.1 200 OK\r\nContent-Length: $n\r\n\r\n" * "x"^n
         @test String(take!(io.bytes)) == expected
-        @test io.writes == (n <= 4096 ? 1 : 2)
+        @test io.writes == (n <= 16384 ? 1 : 2)
         HTTP.write_response!(io, response)
         @test String(take!(io.bytes)) == expected
         @test body == (as_string ? "x"^n : fill(UInt8('x'), n))
@@ -72,7 +72,7 @@ end
 
 @testset "HTTP/1 connection write buffer reuses storage without retaining large heads" begin
     buffer = UInt8[]
-    bodies = [fill(UInt8('x'), n) for n in (2, 1024, 4096, 16, 0, 4097, 2)]
+    bodies = [fill(UInt8('x'), n) for n in (2, 1024, 16384, 16, 0, 16385, 2)]
     responses = [HTTP.Response(200, body) for body in bodies]
     for _ in 1:2, response in responses
         io = ResponseWriteProbe()
@@ -80,12 +80,12 @@ end
         HTTP._write_response_parts!(io, head, response, chunked, trailers, allows_body, buffer)
         n = response.content_length
         @test String(take!(io.bytes)) == "HTTP/1.1 200 OK\r\nContent-Length: $n\r\n\r\n" * "x"^n
-        @test io.writes == (n <= 4096 ? 1 : 2)
+        @test io.writes == (n <= 16384 ? 1 : 2)
         @test response.body == fill(UInt8('x'), n)
     end
     saved_buffer = copy(buffer)
     saved_pointer = pointer(buffer)
-    large = HTTP.Response(200, "body"; headers=["X-Large" => "a"^16384])
+    large = HTTP.Response(200, "body"; headers=["X-Large" => "a"^33000])
     io = ResponseWriteProbe()
     head, chunked, trailers, allows_body = HTTP._response_head(large, false)
     expected = vcat(head, codeunits("body"))
@@ -127,4 +127,30 @@ end
             wait(server)
         end
     end
+end
+
+@testset "HTTP/1 fast response head edge cases" begin
+    # Header values with leading/trailing OWS or CR/LF fall back to normalization.
+    r_ows = HTTP.Response(200, "ok"; headers=["X-Test" => "  padded  "])
+    head, chunked, trailers, allows_body = HTTP._response_head(r_ows, false)
+    @test String(head) == "HTTP/1.1 200 OK\r\nX-Test: padded\r\nContent-Length: 2\r\n\r\n"
+    @test !chunked && isempty(trailers) && allows_body
+
+    # Invalid header names and control bytes still throw ProtocolError.
+    @test_throws HTTP.ProtocolError HTTP._response_head(HTTP.Response(200, "ok"; headers=["Bad Name" => "v"]), false)
+    @test_throws HTTP.ProtocolError HTTP._response_head(HTTP.Response(200, "ok"; headers=["X-Bad" => "a\0b"]), false)
+
+    # Custom reason phrases and uncommon statuses serialize identically.
+    r_custom = HTTP.Response(418, "tea"; headers=["Content-Type" => "text/plain"])
+    head_custom, _, _, _ = HTTP._response_head(r_custom, false)
+    head_custom_str = String(head_custom)
+    @test startswith(head_custom_str, "HTTP/1.1 418 ")
+    @test occursin("Content-Type: text/plain\r\nContent-Length: 3\r\n\r\n", head_custom_str)
+
+    # Connection: close and HTTP/1.0 peers fall back properly.
+    r_close = HTTP.Response(200, "ok"; headers=["Connection" => "close"])
+    head_close, _, _, _ = HTTP._response_head(r_close, false)
+    @test occursin("Connection: close\r\n", String(head_close))
+    head_10, _, _, _ = HTTP._response_head(HTTP.Response(200, "ok"), false, true)
+    @test startswith(String(head_10), "HTTP/1.1 200 OK\r\n")
 end

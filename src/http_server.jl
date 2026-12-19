@@ -458,7 +458,9 @@ end
 
 @inline function _set_conn_state!(conn::_ServerConn, state::_ConnState.T)::Nothing
     @atomic :release conn.state = state
-    @atomic :release conn.state_unix_sec = floor(Int64, time())
+    if state == _ConnState.NEW
+        @atomic :release conn.state_unix_sec = floor(Int64, time())
+    end
     return nothing
 end
 
@@ -955,8 +957,8 @@ function _rebuffered_request(
     return _request_nocopy(
         request.method,
         request.target,
-        copy(request.headers),
-        copy(request.trailers),
+        request.headers,
+        request.trailers,
         body,
         request.host,
         content_length,
@@ -1471,7 +1473,63 @@ function _wait_after_accept_error(err::Base.SystemError, delay_s::Float64)::Floa
     return delay_s
 end
 
-function _serve_listener!(server::Server, listener::Union{TCP.Listener,TLS.Listener}, ready::Threads.Event)
+function _serve_tcp_conn!(server::Server, tracked::_ServerConn)::Nothing
+    entered_helper = false
+    try
+        conn = tracked.conn::TCP.Conn
+        use_h2, reader_source = _probe_h2_preface!(server, conn)
+        entered_helper = true
+        if use_h2
+            return _serve_h2_conn!(server, tracked, reader_source)
+        end
+        # With h2c on, the probe already armed the first request's header deadline.
+        return _serve_h1_conn!(server, tracked, reader_source, server.allow_h2c)
+    catch err
+        action = _classify_server_conn_error(err::Exception)
+        if action == _SERVER_CONN_ERR_TIMEOUT
+            _try_write_server_error!(tracked.conn, nothing, 408)
+            return nothing
+        end
+        if action == _SERVER_CONN_ERR_CLOSE
+            return nothing
+        end
+        rethrow(err)
+    finally
+        if !entered_helper
+            _finalize_server_conn!(server, tracked)
+        end
+    end
+end
+
+function _serve_listener!(server::Server, listener::TCP.Listener, ready::Threads.Event)
+    _server_shutting_down(server) && throw(ProtocolError("server is shutting down"))
+    _mark_server_listening!(server, listener)
+    notify(ready)
+    accept_delay_s = 0.0
+    while true
+        _server_shutting_down(server) && return nothing
+        conn = try
+            _accept_server_conn!(listener)
+        catch err
+            if _server_shutting_down(server)
+                return nothing
+            end
+            if err isa IOPoll.NetClosingError || err isa EOFError
+                return nothing
+            end
+            err isa Base.SystemError || rethrow(err)
+            accept_delay_s = _wait_after_accept_error(err, accept_delay_s)
+            continue
+        end
+        accept_delay_s = 0.0
+        tracked = _ServerConn(conn, ReentrantLock(), nothing, _ConnState.NEW, floor(Int64, time()))
+        _track_conn!(server, tracked)
+        @_spawn_interactive _serve_tcp_conn!(server, tracked)
+    end
+    return nothing
+end
+
+function _serve_listener!(server::Server, listener::TLS.Listener, ready::Threads.Event)
     _server_shutting_down(server) && throw(ProtocolError("server is shutting down"))
     _mark_server_listening!(server, listener)
     notify(ready)
@@ -2066,6 +2124,7 @@ function precompile_server(::Type{F}) where {F}
         ok &= precompile(_serve_listener!, (S, L, Threads.Event))
     end
     ok &= precompile(_serve_conn!, (S, _ServerConn))
+    ok &= precompile(_serve_tcp_conn!, (S, _ServerConn))
     for C in (TCP.Conn, TLS.Conn)
         ok &= precompile(_handle_h2_stream!, (
             S, _ServerConn, C, ReentrantLock, _H2SendWindowState, ReentrantLock,

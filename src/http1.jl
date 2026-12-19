@@ -920,12 +920,88 @@ function _write_response!(io::IO, response::Response, response_to_head::Bool)
 end
 
 # Bound the extra copy when combining an HTTP/1 head with a buffered body.
+# Streaming handlers flush once buffered writes pass `_FIXED_BODY_COALESCE_BYTES`;
+# pre-buffered `Response` values already hold the full body in memory, so they
+# coalesce up to `_BUFFERED_BODY_COALESCE_BYTES` into one socket write.
 const _FIXED_BODY_COALESCE_BYTES = 4096
-const _RESPONSE_WRITE_BUFFER_BYTES = 2 * _FIXED_BODY_COALESCE_BYTES
+const _BUFFERED_BODY_COALESCE_BYTES = 16384
+const _RESPONSE_WRITE_BUFFER_BYTES = 2 * _BUFFERED_BODY_COALESCE_BYTES
+
+# Shared empty Headers sentinel returned when a response has no trailers.
+const _EMPTY_READONLY_HEADERS = Headers()
+
+@inline function _append_str_bytes!(buf::Vector{UInt8}, s::String)
+    n = ncodeunits(s)
+    old = length(buf)
+    resize!(buf, old + n)
+    GC.@preserve s buf unsafe_copyto!(pointer(buf, old + 1), pointer(s), n)
+    return buf
+end
+
+@inline function _append_int_ascii!(buf::Vector{UInt8}, v::Int64)
+    if v < 10
+        push!(buf, UInt8('0') + UInt8(v))
+        return buf
+    end
+    n = 0
+    t = v
+    while t > 0
+        t ÷= 10
+        n += 1
+    end
+    old = length(buf)
+    resize!(buf, old + n)
+    t = v
+    @inbounds for i in n:-1:1
+        q = t ÷ 10
+        buf[old + i] = UInt8('0') + UInt8(t - q * 10)
+        t = q
+    end
+    return buf
+end
+
+@inline function _is_valid_normalized_header_value(v::String)::Bool
+    bytes = codeunits(v)
+    n = length(bytes)
+    n == 0 && return true
+    @inbounds b1 = bytes[1]
+    @inbounds bn = bytes[n]
+    (b1 == 0x20 || b1 == 0x09 || bn == 0x20 || bn == 0x09) && return false
+    @inbounds for i in 1:n
+        b = bytes[i]
+        if (b < 0x20 && b != 0x09) || b == 0x7f
+            return false
+        end
+    end
+    return true
+end
+
+@inline function _append_status_line_bytes!(buf::Vector{UInt8}, response::Response)
+    status = response.status
+    if isempty(response.reason)
+        if status == 200
+            return _append_str_bytes!(buf, "HTTP/1.1 200 OK\r\n")
+        elseif status == 400
+            return _append_str_bytes!(buf, "HTTP/1.1 400 Bad Request\r\n")
+        elseif status == 404
+            return _append_str_bytes!(buf, "HTTP/1.1 404 Not Found\r\n")
+        elseif status == 201
+            return _append_str_bytes!(buf, "HTTP/1.1 201 Created\r\n")
+        elseif status == 500
+            return _append_str_bytes!(buf, "HTTP/1.1 500 Internal Server Error\r\n")
+        end
+    end
+    reason_text = _response_reason_phrase(response)
+    _append_str_bytes!(buf, "HTTP/1.1 ")
+    _append_int_ascii!(buf, Int64(status))
+    push!(buf, UInt8(' '))
+    _append_str_bytes!(buf, reason_text)
+    return _append_str_bytes!(buf, "\r\n")
+end
 
 function _write_response_parts!(io::IO, head::Vector{UInt8}, response::Response, use_chunked::Bool, trailer_values::Headers, allows_body::Bool, buffer::Vector{UInt8}=head)::Nothing
     body = response.body
-    if allows_body && !use_chunked && 0 < response.content_length <= _FIXED_BODY_COALESCE_BYTES &&
+    if allows_body && !use_chunked && 0 < response.content_length <= _BUFFERED_BODY_COALESCE_BYTES &&
        body isa Union{AbstractString,AbstractVector{UInt8}}
         # Large response heads must not enlarge a connection's retained buffer.
         if buffer !== head && length(head) + response.content_length <= _RESPONSE_WRITE_BUFFER_BYTES
@@ -948,6 +1024,49 @@ end
 # (`peer_http10`), a body that would be chunked is instead ended by closing the
 # connection (RFC 9112 §6.1).
 function _response_head(response::Response, response_to_head::Bool, peer_http10::Bool=false)::Tuple{Vector{UInt8},Bool,Headers,Bool}
+    status = response.status
+    body = response.body
+    cl = response.content_length
+    # Fast path for standard fixed-length HTTP/1.1 responses: avoids copying
+    # `response.headers`, allocating an `IOBuffer`, formatting `string(cl)`,
+    # and allocating an empty trailers `Headers`.
+    if !response_to_head && !response.close && cl >= 0 &&
+       _body_allowed_for_status(status) && isempty(response.trailers) &&
+       !(response.proto_major == UInt8(1) && response.proto_minor == UInt8(0)) &&
+       !peer_http10 && (body isa Union{String,Vector{UInt8},EmptyBody})
+        actual = body isa String ? ncodeunits(body) : body isa EmptyBody ? 0 : length(body)
+        if actual == cl
+            entries = response.headers.entries
+            fast_ok = true
+            head_cap = 96
+            @inbounds for i in eachindex(entries)
+                k, v = entries[i]
+                if _ascii_equal_fold(k, "Transfer-Encoding") || _ascii_equal_fold(k, "Connection") ||
+                   _ascii_equal_fold(k, "Trailer") || _ascii_equal_fold(k, "Content-Length") ||
+                   !_valid_header_field_name(k) || !_is_valid_normalized_header_value(v)
+                    fast_ok = false
+                    break
+                end
+                head_cap += ncodeunits(k) + ncodeunits(v) + 4
+            end
+            if fast_ok
+                buf = Vector{UInt8}(undef, head_cap)
+                empty!(buf)
+                _append_status_line_bytes!(buf, response)
+                @inbounds for i in eachindex(entries)
+                    k, v = entries[i]
+                    _append_str_bytes!(buf, k)
+                    _append_str_bytes!(buf, ": ")
+                    _append_str_bytes!(buf, v)
+                    _append_str_bytes!(buf, "\r\n")
+                end
+                _append_str_bytes!(buf, "Content-Length: ")
+                _append_int_ascii!(buf, cl)
+                _append_str_bytes!(buf, "\r\n\r\n")
+                return buf, false, _EMPTY_READONLY_HEADERS, true
+            end
+        end
+    end
     headers = copy(response.headers)
     response_close = response.close || _should_close_connection(headers, response.proto_major, response.proto_minor)
     response_close && setheader(headers, "Connection", "close")
@@ -980,7 +1099,7 @@ function _response_head(response::Response, response_to_head::Bool, peer_http10:
         removeheader(headers, "Transfer-Encoding")
         setheader(headers, "Connection", "close")
     end
-    trailer_values = use_chunked ? _prepare_trailer_header!(headers, response.trailers) : Headers()
+    trailer_values = use_chunked ? _prepare_trailer_header!(headers, response.trailers) : _EMPTY_READONLY_HEADERS
     _normalize_outgoing_headers!(headers)
     # `allows_body` already rules out HEAD.
     allows_body && _check_response_body_unsent(response, nothing)
