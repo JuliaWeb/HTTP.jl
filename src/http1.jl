@@ -920,12 +920,72 @@ function _write_response!(io::IO, response::Response, response_to_head::Bool)
 end
 
 # Bound the extra copy when combining an HTTP/1 head with a buffered body.
+# Streaming handlers flush once buffered writes pass `_FIXED_BODY_COALESCE_BYTES`;
+# pre-buffered `Response` values already hold the full body in memory, so they
+# coalesce up to `_BUFFERED_BODY_COALESCE_BYTES` into one socket write.
 const _FIXED_BODY_COALESCE_BYTES = 4096
-const _RESPONSE_WRITE_BUFFER_BYTES = 2 * _FIXED_BODY_COALESCE_BYTES
+const _BUFFERED_BODY_COALESCE_BYTES = 16384
+const _RESPONSE_WRITE_BUFFER_BYTES = 2 * _BUFFERED_BODY_COALESCE_BYTES
+
+@inline function _put_string!(buf::Vector{UInt8}, pos::Int, s::String)
+    n = ncodeunits(s)
+    checkbounds(buf, pos:pos+n-1)
+    GC.@preserve s buf unsafe_copyto!(pointer(buf, pos), pointer(s), n)
+    return pos + n
+end
+
+@inline function _put_decimal!(buf::Vector{UInt8}, pos::Int, value::Int64, n::Int)
+    for i in n:-1:1
+        value, digit = divrem(value, 10)
+        buf[pos + i - 1] = UInt8('0') + UInt8(digit)
+    end
+    return pos + n
+end
+
+# A fixed body needs only a generated Content-Length. Leave headers that
+# require rewriting, framing choices or connection handling to the general
+# writer. Use the same validators and reason phrases on both paths.
+function _fixed_response_head(response::Response)
+    header_bytes = 0
+    for (key, value) in response.headers.entries
+        if _ascii_equal_fold(key, "Transfer-Encoding") || _ascii_equal_fold(key, "Connection") ||
+           _ascii_equal_fold(key, "Trailer") || _ascii_equal_fold(key, "Content-Length") ||
+           !_valid_header_field_name(key) || _normalize_header_field_value(value) !== value
+            return nothing
+        end
+        header_bytes += ncodeunits(key) + ncodeunits(value) + 4
+    end
+    _check_response_body_unsent(response, nothing)
+    reason = _response_reason_phrase(response)
+    digits = ndigits(response.content_length)
+    # The status is exactly three digits after _response_reason_phrase.
+    n = sizeof("HTTP/1.1 000 \r\nContent-Length: \r\n\r\n") + ncodeunits(reason) + header_bytes + digits
+    buf = Vector{UInt8}(undef, n)
+    if response.status == 200 && isempty(response.reason)
+        pos = _put_string!(buf, 1, "HTTP/1.1 200 OK\r\n")
+    else
+        pos = _put_string!(buf, 1, "HTTP/1.1 ")
+        pos = _put_decimal!(buf, pos, Int64(response.status), 3)
+        pos = _put_string!(buf, pos, " ")
+        pos = _put_string!(buf, pos, reason)
+        pos = _put_string!(buf, pos, "\r\n")
+    end
+    for (key, value) in response.headers.entries
+        pos = _put_string!(buf, pos, key)
+        pos = _put_string!(buf, pos, ": ")
+        pos = _put_string!(buf, pos, value)
+        pos = _put_string!(buf, pos, "\r\n")
+    end
+    pos = _put_string!(buf, pos, "Content-Length: ")
+    pos = _put_decimal!(buf, pos, response.content_length, digits)
+    pos = _put_string!(buf, pos, "\r\n\r\n")
+    resize!(buf, pos - 1)
+    return buf
+end
 
 function _write_response_parts!(io::IO, head::Vector{UInt8}, response::Response, use_chunked::Bool, trailer_values::Headers, allows_body::Bool, buffer::Vector{UInt8}=head)::Nothing
     body = response.body
-    if allows_body && !use_chunked && 0 < response.content_length <= _FIXED_BODY_COALESCE_BYTES &&
+    if allows_body && !use_chunked && 0 < response.content_length <= _BUFFERED_BODY_COALESCE_BYTES &&
        body isa Union{AbstractString,AbstractVector{UInt8}}
         # Large response heads must not enlarge a connection's retained buffer.
         if buffer !== head && length(head) + response.content_length <= _RESPONSE_WRITE_BUFFER_BYTES
@@ -948,6 +1008,13 @@ end
 # (`peer_http10`), a body that would be chunked is instead ended by closing the
 # connection (RFC 9112 §6.1).
 function _response_head(response::Response, response_to_head::Bool, peer_http10::Bool=false)::Tuple{Vector{UInt8},Bool,Headers,Bool}
+    if !response_to_head && !peer_http10 && !response.close && response.content_length >= 0 &&
+       response.proto_major == 1 && response.proto_minor == 1 && _body_allowed_for_status(response.status) &&
+       isempty(response.trailers) && response.body isa Union{String,Vector{UInt8},EmptyBody}
+        head = _fixed_response_head(response)
+        # Only chunked writes consume trailers. No copy is needed here.
+        head === nothing || return head, false, response.trailers, true
+    end
     headers = copy(response.headers)
     response_close = response.close || _should_close_connection(headers, response.proto_major, response.proto_minor)
     response_close && setheader(headers, "Connection", "close")

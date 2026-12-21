@@ -53,7 +53,7 @@ mutable struct _ServerConn
     lock::ReentrantLock
     shutdown_hook::Union{Nothing,_H2ShutdownHook}
     @atomic state::_ConnState.T
-    @atomic state_unix_sec::Int64
+    const accepted_unix_sec::Int64
 end
 
 Base.hash(conn::_ServerConn, h::UInt) = hash(objectid(conn), h)
@@ -458,7 +458,6 @@ end
 
 @inline function _set_conn_state!(conn::_ServerConn, state::_ConnState.T)::Nothing
     @atomic :release conn.state = state
-    @atomic :release conn.state_unix_sec = floor(Int64, time())
     return nothing
 end
 
@@ -777,7 +776,7 @@ function _close_idle_conns!(server::Server)::Bool
             continue
         end
         if state == _ConnState.NEW
-            state_sec = @atomic :acquire tracked.state_unix_sec
+            state_sec = tracked.accepted_unix_sec
             if state_sec != 0 && state_sec < now_sec - 5
                 _close_server_conn!(tracked)
             end
@@ -1247,10 +1246,11 @@ function _drain_before_close!(conn::Union{TCP.Conn,TLS.Conn})::Nothing
     return nothing
 end
 
-function _serve_conn!(server::Server, tracked::_ServerConn)::Nothing
+# Pass the accepted socket directly so the task specializes on its transport
+# even though the server tracks both TCP and TLS in the same collection.
+function _serve_conn!(server::Server, tracked::_ServerConn, conn::Union{TCP.Conn,TLS.Conn})::Nothing
     entered_helper = false
     try
-        conn = tracked.conn
         if conn isa TLS.Conn
             _set_read_deadline_for_header!(server, conn::TLS.Conn)
             # TLS needs an explicit handshake here so ALPN can pick h2 vs h1
@@ -1494,7 +1494,7 @@ function _serve_listener!(server::Server, listener::Union{TCP.Listener,TLS.Liste
         accept_delay_s = 0.0
         tracked = _ServerConn(conn, ReentrantLock(), nothing, _ConnState.NEW, floor(Int64, time()))
         _track_conn!(server, tracked)
-        @_spawn_interactive _serve_conn!(server, tracked)
+        @_spawn_interactive _serve_conn!(server, tracked, conn)
     end
     return nothing
 end
@@ -2065,8 +2065,8 @@ function precompile_server(::Type{F}) where {F}
     for L in (TCP.Listener, TLS.Listener)
         ok &= precompile(_serve_listener!, (S, L, Threads.Event))
     end
-    ok &= precompile(_serve_conn!, (S, _ServerConn))
     for C in (TCP.Conn, TLS.Conn)
+        ok &= precompile(_serve_conn!, (S, _ServerConn, C))
         ok &= precompile(_handle_h2_stream!, (
             S, _ServerConn, C, ReentrantLock, _H2SendWindowState, ReentrantLock,
             Dict{UInt32,_H2ServerStreamState}, UInt32, _H2ServerStreamState, Vector{HeaderField},
