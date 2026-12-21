@@ -2808,3 +2808,61 @@ end
         @test count(record -> record.message == "server handler error", logger.logs) == 1
     end
 end
+
+@testset "HTTP servefile concrete return inference and graceful close(server; timeout)" begin
+    # servefile and fileserver return a concrete union rather than abstract Response
+    rt_servefile = only(Base.return_types(HT.servefile, (HT.Request{HT.EmptyBody}, String)))
+    @test rt_servefile !== HT.Response && rt_servefile !== Any
+    @test rt_servefile <: Union{HT.Response{HT.EmptyBody}, HT.Response{HT._SeekableResponseBody{IOStream}}}
+
+    # Invalid close timeout throws ArgumentError
+    server_val = HT.serve!(req -> HT.Response(200, "ok"), "127.0.0.1", 0; listenany = true)
+    try
+        for bad in (-0.1, NaN, Inf, -Inf)
+            @test_throws ArgumentError close(server_val; timeout = bad)
+        end
+    finally
+        close(server_val; timeout = 1.0)
+    end
+
+    # Graceful close(server; timeout) lets a fast in-flight request finish cleanly
+    started = Base.Event()
+    release = Base.Event()
+    server_graceful = HT.serve!(function (req)
+        notify(started)
+        wait(release)
+        return HT.Response(200, "drained")
+    end, "127.0.0.1", 0; listenany = true)
+    addr = HT.server_addr(server_graceful)
+    client_task = @async HT.get("http://$(addr)/")
+    wait(started)
+    close_task = @async close(server_graceful; timeout = 5.0)
+    sleep(0.05)
+    notify(release)
+    resp = fetch(client_task)
+    @test resp.status == 200
+    @test String(resp.body) == "drained"
+    wait(close_task)
+
+    # close(server; timeout) bounds shutdown when a handler stalls past the deadline
+    stalled = Base.Event()
+    unblock = Base.Event()
+    server_bounded = HT.serve!(function (req)
+        notify(stalled)
+        wait(unblock)
+        return HT.Response(200, "late")
+    end, "127.0.0.1", 0; listenany = true)
+    addr_b = HT.server_addr(server_bounded)
+    client_b = @async try
+        HT.get("http://$(addr_b)/"; retries = 0)
+    catch err
+        err
+    end
+    wait(stalled)
+    t0 = time()
+    close(server_bounded; timeout = 0.08)
+    elapsed = time() - t0
+    @test elapsed < 2.0
+    notify(unblock)
+    fetch(client_b)
+end

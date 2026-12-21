@@ -817,23 +817,50 @@ function forceclose(server::Server)::Nothing
 end
 
 """
-    close(server)
+    close(server; timeout=nothing)
 
 Gracefully stop accepting new connections, wait for active work to quiesce, and
 then close the remaining tracked connections.
+
+When `timeout` (in seconds, finite and nonnegative) is given, force-close any
+connections that are still active after `timeout` seconds rather than waiting
+indefinitely.
 """
-function Base.close(server::Server)::Nothing
+function Base.close(server::Server; timeout::Union{Nothing,Real}=nothing)::Nothing
+    timeout_ns::Int64 = if timeout === nothing
+        Int64(-1)
+    else
+        t = Float64(timeout)
+        (isfinite(t) && t >= 0.0) || throw(ArgumentError("close timeout must be finite and nonnegative"))
+        round(Int64, min(t, 31_536_000.0) * 1.0e9)
+    end
+    return _close_server!(server, timeout_ns)
+end
+
+function _close_server!(server::Server, timeout_ns::Int64)::Nothing
     state = _server_state(server)
     state == _ServerState.CLOSED && return nothing
-    initiated = _begin_shutdown!(server)
+    _begin_shutdown!(server)
     _close_listener!(server)
     _request_conn_shutdowns!(server)
     wait(server)
+    deadline_ns = timeout_ns >= 0 ? Int64(time_ns()) + timeout_ns : Int64(0)
     poll_s = 0.001
     while true
         _request_conn_shutdowns!(server)
         _close_idle_conns!(server) && break
-        IOPoll.sleep(poll_s)
+        if timeout_ns >= 0
+            remaining_ns = deadline_ns - Int64(time_ns())
+            if remaining_ns <= 0
+                for tracked in _server_conns(server)
+                    _close_server_conn!(tracked)
+                end
+                break
+            end
+            IOPoll.sleep(min(poll_s, Float64(remaining_ns) * 1.0e-9))
+        else
+            IOPoll.sleep(poll_s)
+        end
         poll_s < 0.5 && (poll_s = min(poll_s * 2, 0.5))
     end
     _set_server_state!(server, _ServerState.CLOSED)
