@@ -2825,7 +2825,7 @@ end
         close(server_val; timeout = 1.0)
     end
 
-    # Graceful close(server; timeout) lets a fast in-flight request finish cleanly
+    # Graceful close(server; timeout) lets an in-flight request finish cleanly
     started = Base.Event()
     release = Base.Event()
     server_graceful = HT.serve!(function (req)
@@ -2837,14 +2837,18 @@ end
     client_task = @async HT.get("http://$(addr)/")
     wait(started)
     close_task = @async close(server_graceful; timeout = 5.0)
-    sleep(0.05)
+    while HT._server_state(server_graceful) != HT._ServerState.CLOSING
+        yield()
+    end
+    @test !istaskdone(close_task)
     notify(release)
     resp = fetch(client_task)
     @test resp.status == 200
     @test String(resp.body) == "drained"
     wait(close_task)
+    @test HT._server_state(server_graceful) == HT._ServerState.CLOSED
 
-    # close(server; timeout) bounds shutdown when a handler stalls past the deadline
+    # close(server; timeout) force-closes stalled connections when the deadline expires
     stalled = Base.Event()
     unblock = Base.Event()
     server_bounded = HT.serve!(function (req)
@@ -2859,10 +2863,8 @@ end
         err
     end
     wait(stalled)
-    t0 = time()
-    close(server_bounded; timeout = 0.08)
-    elapsed = time() - t0
-    @test elapsed < 2.0
+    close(server_bounded; timeout = 0.05)
+    @test HT._server_state(server_bounded) == HT._ServerState.CLOSED
     notify(unblock)
     fetch(client_b)
 end
