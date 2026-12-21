@@ -15,7 +15,7 @@ end
 Base.write(io::ResponseWriteProbe, b::UInt8) = unsafe_write(io, Ref(b), UInt(1))
 
 @testset "HTTP/1 reusable response bodies share the head write" begin
-    for n in (0, 2, 4096, 16384, 16385, 131072), as_string in (false, true)
+    for n in (0, 2, 4096, 4097, 16384, 16385, 131072), as_string in (false, true)
         body = as_string ? "x"^n : fill(UInt8('x'), n)
         response = HTTP.Response(200, body)
         io = ResponseWriteProbe()
@@ -140,12 +140,17 @@ end
     @test_throws HTTP.ProtocolError HTTP._response_head(HTTP.Response(200, "ok"; headers=["Bad Name" => "v"]), false)
     @test_throws HTTP.ProtocolError HTTP._response_head(HTTP.Response(200, "ok"; headers=["X-Bad" => "a\0b"]), false)
 
-    # Custom reason phrases and uncommon statuses serialize identically.
-    r_custom = HTTP.Response(418, "tea"; headers=["Content-Type" => "text/plain"])
-    head_custom, _, _, _ = HTTP._response_head(r_custom, false)
-    head_custom_str = String(head_custom)
-    @test startswith(head_custom_str, "HTTP/1.1 418 ")
-    @test occursin("Content-Type: text/plain\r\nContent-Length: 3\r\n\r\n", head_custom_str)
+    # Compare against the general writer, which handles an explicit length.
+    for status in (200, 201, 400, 404, 418, 500, 599), reason in ("", "Custom phrase")
+        r = HTTP.Response(status, "tea"; reason, headers=["X-Test" => "a", "X-Test" => "b"])
+        head, _, _, _ = HTTP._response_head(r, false)
+        HTTP.setheader(r.headers, "Content-Length", "3")
+        @test head == first(HTTP._response_head(r, false))
+    end
+    @test_throws HTTP.ProtocolError HTTP._response_head(HTTP.Response(200, "ok"; reason="a\rb"), false)
+    r = HTTP.Response(200, "ok"; headers=["X-Test" => "a\r\nb"])
+    @test occursin("X-Test: a  b\r\n", String(first(HTTP._response_head(r, false))))
+    @test HTTP.header(r.headers, "X-Test") == "a\r\nb"
 
     # Connection: close and HTTP/1.0 peers fall back properly.
     r_close = HTTP.Response(200, "ok"; headers=["Connection" => "close"])
