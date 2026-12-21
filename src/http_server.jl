@@ -727,9 +727,14 @@ function _server_conns(server::Server)::Vector{_ServerConn}
     return tracked
 end
 
-function _request_conn_shutdowns!(server::Server)::Nothing
+function _request_conn_shutdowns!(server::Server, deadline_ns::Int64=Int64(0))::Nothing
     for tracked in _server_conns(server)
-        _notify_conn_shutdown!(tracked, _server_write_deadline_ns(server))
+        write_deadline = _server_write_deadline_ns(server)
+        if deadline_ns > 0
+            Int64(time_ns()) >= deadline_ns && break
+            write_deadline = write_deadline == 0 ? deadline_ns : min(write_deadline, deadline_ns)
+        end
+        _notify_conn_shutdown!(tracked, write_deadline)
     end
     return nothing
 end
@@ -806,7 +811,7 @@ Stop `server` at once: stop accepting connections and close every open
 connection, including those with requests in progress.
 """
 function forceclose(server::Server)::Nothing
-    initiated = _begin_shutdown!(server)
+    _begin_shutdown!(server)
     _close_listener!(server)
     for tracked in _server_conns(server)
         _close_server_conn!(tracked)
@@ -817,24 +822,38 @@ function forceclose(server::Server)::Nothing
 end
 
 """
-    close(server)
+    close(server; timeout=nothing)
 
-Gracefully stop accepting new connections, wait for active work to quiesce, and
-then close the remaining tracked connections.
+Stop accepting connections and allow active requests to finish. With a finite,
+nonnegative `timeout` in seconds, close the remaining connections when that
+grace period ends. Zero gives no grace period. By default there is no deadline.
+
+Closing a connection does not interrupt a handler performing unrelated work.
 """
-function Base.close(server::Server)::Nothing
-    state = _server_state(server)
-    state == _ServerState.CLOSED && return nothing
-    initiated = _begin_shutdown!(server)
+function Base.close(server::Server; timeout::Union{Nothing,Real}=nothing)::Nothing
+    deadline_ns = Int64(0)
+    if timeout !== nothing
+        isfinite(timeout) && timeout >= 0 || throw(ArgumentError("close timeout must be finite and nonnegative"))
+        start_ns = Int64(time_ns())
+        budget = Float64(timeout) * 1.0e9
+        deadline_ns = budget >= typemax(Int64) - start_ns ? typemax(Int64) : start_ns + round(Int64, budget)
+    end
+    _server_state(server) == _ServerState.CLOSED && return nothing
+    _begin_shutdown!(server)
     _close_listener!(server)
-    _request_conn_shutdowns!(server)
+    _request_conn_shutdowns!(server, deadline_ns)
     wait(server)
     poll_s = 0.001
     while true
-        _request_conn_shutdowns!(server)
+        _request_conn_shutdowns!(server, deadline_ns)
         _close_idle_conns!(server) && break
+        if deadline_ns > 0
+            remaining_ns = deadline_ns - Int64(time_ns())
+            remaining_ns <= 0 && return forceclose(server)
+            poll_s = min(poll_s, remaining_ns * 1.0e-9)
+        end
         IOPoll.sleep(poll_s)
-        poll_s < 0.5 && (poll_s = min(poll_s * 2, 0.5))
+        poll_s = min(poll_s * 2, 0.5)
     end
     _set_server_state!(server, _ServerState.CLOSED)
     return nothing

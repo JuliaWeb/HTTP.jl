@@ -336,8 +336,8 @@ function _source_size(source::IO, size::Union{Nothing,Integer})::Int64
         total = position(source)
         seekstart(source)
         return Int64(total)
-    catch err
-        throw(ArgumentError("servecontent requires a seekable source or explicit size: $(sprint(showerror, err))"))
+    catch
+        throw(ArgumentError("servecontent requires a seekable source or explicit size"))
     end
 end
 
@@ -604,13 +604,15 @@ end
     return dot != 0 && dot > slash
 end
 
+# Keep response body types concrete through the file-serving helpers so
+# trimmed builds can select the response writer statically.
 function _server_response(
     request::Request,
     status::Integer,
     headers=Headers(),
     body::AbstractBody=EmptyBody(),
     content_length::Integer=0,
-)::Response
+)
     return Response(
         status,
         body;
@@ -652,7 +654,7 @@ function _sanitize_redirect_location(location::AbstractString)::String
     return raw
 end
 
-function _redirect_response(request::Request, location::AbstractString)::Response
+function _redirect_response(request::Request, location::AbstractString)
     headers = Headers()
     # Always normalize so a canonical redirect Location refers to this server's
     # own origin and can never set an attacker-controlled authority component.
@@ -660,7 +662,7 @@ function _redirect_response(request::Request, location::AbstractString)::Respons
     return _server_response(request, 301, headers)
 end
 
-function _method_not_allowed_response(request::Request)::Response
+function _method_not_allowed_response(request::Request)
     headers = Headers()
     setheader(headers, "Allow", "GET, HEAD")
     return _server_response(request, 405, headers)
@@ -679,7 +681,7 @@ function _resolve_file_etag(path::String, st, etag)
     return String(etag)
 end
 
-function _finalize_servefile_source!(response::Response, source::IO)::Response
+function _finalize_servefile_source!(response::Response, source::IO)
     if response.body isa _SeekableResponseBody
         (response.body::_SeekableResponseBody).owns_io = true
     else
@@ -697,7 +699,7 @@ function _servefile_response(
     redirect_canonical::Bool,
     etag=nothing,
     cache_control::Union{Nothing,AbstractString}=nothing,
-)::Response
+)
     if redirect_canonical && endswith(request_path, "/" * index_file)
         location = String(SubString(request_path, firstindex(request_path), lastindex(request_path) - length(index_file)))
         return _redirect_response(request, location * query_suffix)
@@ -765,7 +767,7 @@ function servefile(
     redirect_canonical::Bool=true,
     etag=nothing,
     cache_control::Union{Nothing,AbstractString}=nothing,
-)::Response
+)
     (request.method == "GET" || request.method == "HEAD") || return _method_not_allowed_response(request)
     request_path, query_suffix = _request_path_and_query(request.target)
     try

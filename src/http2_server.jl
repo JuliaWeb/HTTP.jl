@@ -1810,9 +1810,21 @@ function _request_h2_conn_shutdown!(
 )::Nothing
     @atomic :release control.shutdown_requested = true
     (@atomic :acquire control.goaway_sent) && return nothing
-    last_stream_id = @atomic :acquire control.graceful_last_stream_id
-    _try_write_h2_goaway!(conn, write_lock, last_stream_id, UInt32(0), write_deadline_ns)
-    @atomic :release control.goaway_sent = true
+    # Waiting for a busy writer has no socket deadline. The shutdown loop
+    # retries GOAWAY while active streams drain, up to the caller's deadline.
+    if write_deadline_ns > 0
+        trylock(write_lock) || return nothing
+    else
+        lock(write_lock)
+    end
+    try
+        (@atomic :acquire control.goaway_sent) && return nothing
+        last_stream_id = @atomic :acquire control.graceful_last_stream_id
+        _try_write_h2_goaway!(conn, write_lock, last_stream_id, UInt32(0), write_deadline_ns)
+        @atomic :release control.goaway_sent = true
+    finally
+        unlock(write_lock)
+    end
     return nothing
 end
 

@@ -34,7 +34,7 @@ function run_http_trim_client_server()::Nothing
         end
     finally
         # graceful close: also notifies open HTTP/2 connections to shut down
-        server === nothing || close(server::HT.Server)
+        server === nothing || close(server::HT.Server; timeout = 5.0)
         yield()
         GC.gc()
         HTTP.@try_ignore Reseau.IOPoll.shutdown!()
@@ -73,7 +73,7 @@ function run_http_trim_stream_body_reads()::Nothing
             occursin("hello", response) || error("request body not echoed: $(repr(response))")
         end
     finally
-        server === nothing || close(server::HT.Server)
+        server === nothing || close(server::HT.Server; timeout = 5.0)
     end
     return nothing
 end
@@ -111,7 +111,7 @@ function run_http_trim_streamhandler()::Nothing
         )
         occursin("\r\n\r\n127.0.0.1:", response) || error("peer address not echoed: $(repr(response))")
     finally
-        server === nothing || close(server::HT.Server)
+        server === nothing || close(server::HT.Server; timeout = 5.0)
     end
     return nothing
 end
