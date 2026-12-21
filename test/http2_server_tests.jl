@@ -1603,6 +1603,36 @@ end
     @test_throws Exception HT.connect_h2!(address; secure = false, host_resolver = fail_fast_resolver)
 end
 
+@testset "HTTP/2 shutdown deadline includes a busy writer" begin
+    started, release = Base.Event(), Base.Event()
+    server = HT.serve!("127.0.0.1", 0; listenany = true) do req
+        notify(started)
+        wait(release)
+        return HT.Response(200, "late")
+    end
+    address = HT.server_addr(server)
+    conn = nothing
+    try
+        conn, reader = _open_raw_h2_server_conn(address)
+        _write_h2_server_request_headers!(conn, HT.Encoder(), UInt32(1), address, "/slow")
+        wait(started)
+        tracked = only(HT._server_conns(server))
+        hook = tracked.shutdown_hook::HT._H2ShutdownHook
+        lock(hook.write_lock) do
+            # Even a blocked GOAWAY must not postpone forced shutdown.
+            closing = @async close(server; timeout = 0.01)
+            wait(closing)
+            @test HT._server_state(server) == HT._ServerState.CLOSED
+            @test HT._conn_state(tracked) == HT._ConnState.CLOSED
+            @test !(@atomic hook.control.goaway_sent)
+        end
+    finally
+        notify(release)
+        conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
+        HT.forceclose(server)
+    end
+end
+
 @testset "HTTP/2 server close sends GOAWAY and drains active streams" begin
     started = Channel{Nothing}(1)
     release = Channel{Nothing}(1)

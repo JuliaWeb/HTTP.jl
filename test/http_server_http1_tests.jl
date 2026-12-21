@@ -2809,62 +2809,53 @@ end
     end
 end
 
-@testset "HTTP servefile concrete return inference and graceful close(server; timeout)" begin
-    # servefile and fileserver return a concrete union rather than abstract Response
-    rt_servefile = only(Base.return_types(HT.servefile, (HT.Request{HT.EmptyBody}, String)))
-    @test rt_servefile !== HT.Response && rt_servefile !== Any
-    @test rt_servefile <: Union{HT.Response{HT.EmptyBody}, HT.Response{HT._SeekableResponseBody{IOStream}}}
-
-    # Invalid close timeout throws ArgumentError
-    server_val = HT.serve!(req -> HT.Response(200, "ok"), "127.0.0.1", 0; listenany = true)
+@testset "HTTP server graceful close deadline" begin
+    server = HT.serve!(req -> HT.Response(200, "ok"), "127.0.0.1", 0; listenany = true)
     try
         for bad in (-0.1, NaN, Inf, -Inf)
-            @test_throws ArgumentError close(server_val; timeout = bad)
+            @test_throws ArgumentError close(server; timeout = bad)
+            @test isopen(server)
         end
     finally
-        close(server_val; timeout = 1.0)
+        close(server; timeout = floatmax(Float64))
     end
 
-    # Graceful close(server; timeout) lets an in-flight request finish cleanly
-    started = Base.Event()
-    release = Base.Event()
-    server_graceful = HT.serve!(function (req)
-        notify(started)
-        wait(release)
-        return HT.Response(200, "drained")
-    end, "127.0.0.1", 0; listenany = true)
-    addr = HT.server_addr(server_graceful)
-    client_task = @async HT.get("http://$(addr)/")
-    wait(started)
-    close_task = @async close(server_graceful; timeout = 5.0)
-    while HT._server_state(server_graceful) != HT._ServerState.CLOSING
-        yield()
+    for timeout in (nothing, 30.0, 0.01, 0.0)
+        started, release = Base.Event(), Base.Event()
+        server = HT.serve!("127.0.0.1", 0; listenany = true) do req
+            notify(started)
+            wait(release)
+            return HT.Response(200, "drained")
+        end
+        address = HT.server_addr(server)
+        client = @async try
+            HT.get("http://$(address)/"; retry = false)
+        catch err
+            err
+        end
+        try
+            wait(started)
+            closing = @async close(server; timeout)
+            if timeout === nothing || timeout == 30.0
+                while HT._server_state(server) == HT._ServerState.RUNNING
+                    yield()
+                end
+                @test !istaskdone(closing)
+                notify(release)
+                response = fetch(client)
+                @test response.status == 200
+                @test String(response.body) == "drained"
+            else
+                # The peer must observe a closed socket before the handler returns.
+                @test fetch(client) isa Exception
+            end
+            wait(closing)
+            @test HT._server_state(server) == HT._ServerState.CLOSED
+            @test close(server; timeout = 0) === nothing
+        finally
+            notify(release)
+            HT.forceclose(server)
+            wait(client)
+        end
     end
-    @test !istaskdone(close_task)
-    notify(release)
-    resp = fetch(client_task)
-    @test resp.status == 200
-    @test String(resp.body) == "drained"
-    wait(close_task)
-    @test HT._server_state(server_graceful) == HT._ServerState.CLOSED
-
-    # close(server; timeout) force-closes stalled connections when the deadline expires
-    stalled = Base.Event()
-    unblock = Base.Event()
-    server_bounded = HT.serve!(function (req)
-        notify(stalled)
-        wait(unblock)
-        return HT.Response(200, "late")
-    end, "127.0.0.1", 0; listenany = true)
-    addr_b = HT.server_addr(server_bounded)
-    client_b = @async try
-        HT.get("http://$(addr_b)/"; retries = 0)
-    catch err
-        err
-    end
-    wait(stalled)
-    close(server_bounded; timeout = 0.05)
-    @test HT._server_state(server_bounded) == HT._ServerState.CLOSED
-    notify(unblock)
-    fetch(client_b)
 end

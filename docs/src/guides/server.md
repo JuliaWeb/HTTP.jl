@@ -149,7 +149,9 @@ Keep the `Server` that `serve!` or `listen!` returns:
 - `HTTP.port(server)` returns the bound port, which is useful with port `0`.
 - `wait(server)` blocks until the server stops accepting connections.
 - `close(server)` stops accepting connections and waits for the requests in
-  progress to finish.
+  progress to finish. Use `close(server; timeout=5)` for a five-second grace
+  period. The server closes any remaining connections when the period ends.
+  Handlers doing other work can continue after their connections close.
 - `HTTP.forceclose(server)` stops at once and closes every connection.
 
 A server compiles its connection handling for the type of its handler, so a new

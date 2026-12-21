@@ -604,10 +604,8 @@ end
     return dot != 0 && dot > slash
 end
 
-# No `::Response` return annotations on `_server_response`, `_redirect_response`,
-# `_method_not_allowed_response`, `_finalize_servefile_source!`, `_servefile_response`,
-# or `servefile`: widening to abstract `Response` prevents `juliac --trim` from
-# statically dispatching HTTP's response writer on file-serving handlers.
+# Keep response body types concrete through the file-serving helpers so
+# trimmed builds can select the response writer statically.
 function _server_response(
     request::Request,
     status::Integer,
