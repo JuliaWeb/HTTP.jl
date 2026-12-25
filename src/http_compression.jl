@@ -5,12 +5,10 @@
 # zlib writes the gzip format when 16 is added to the size of its window.
 const _GZIP_WINDOW_BITS = 15 + 16
 
-# zlib counts the bytes of one call in 32 bits. A larger body that is already in
-# memory is sent as it is.
-const _GZIP_MAX_BUFFERED_BYTES = Int64(1) << 31
+# Leave room for zlib's output bound in both a Cuint and a Julia array.
+const _GZIP_MAX_BUFFERED_BYTES = min(Int64(1) << 31, typemax(Int) ÷ 2)
 
-# Types that shrink, besides `text/*`, `*+json`, `*+xml` and `*+text`. Images,
-# video, archives and WOFF fonts are compressed already.
+# Types that shrink, besides `text/*`, `*+json`, `*+xml` and `*+text`.
 const _COMPRESSIBLE_MEDIA_TYPES = (
     "application/javascript",
     "application/json",
@@ -35,44 +33,41 @@ function _compressible_media_type(content_type::AbstractString)::Bool
     return media in _COMPRESSIBLE_MEDIA_TYPES
 end
 
-# One entry of Accept-Encoding, such as `gzip;q=0.5`: the coding in lowercase and
-# its weight. A weight that is not a number from 0 to 1 refuses the coding.
-function _coding_and_weight(entry::AbstractString)::Tuple{String,Float64}
-    coding = ""
-    weight = 1.0
-    for (i, part) in enumerate(eachsplit(entry, ';'))
-        if i == 1
-            coding = _ascii_lowercase_string(_strip_ows(part))
-            continue
-        end
-        eq = findfirst('=', part)
-        eq === nothing && continue
-        _ascii_equal_fold(_strip_ows(SubString(part, 1, prevind(part, eq))), "q") || continue
-        text = _strip_ows(SubString(part, nextind(part, eq)))
-        # `tryparse` skips Unicode whitespace with `isspace`, which throws on overlong UTF-8.
-        parsed = isascii(text) ? tryparse(Float64, text) : nothing
-        weight = parsed !== nothing && 0.0 <= parsed <= 1.0 ? parsed : 0.0
+# RFC 9110 §12.4.2 gives weights in thousandths. A malformed weight refuses
+# the coding, including when a wildcard would otherwise accept it.
+function _encoding_weight(parameter::AbstractString)::Int
+    eq = findfirst('=', parameter)
+    eq === nothing && return 0
+    _ascii_equal_fold(_strip_ows(SubString(parameter, 1, prevind(parameter, eq))), "q") || return 0
+    bytes = codeunits(_strip_ows(SubString(parameter, nextind(parameter, eq))))
+    1 <= length(bytes) <= 5 || return 0
+    bytes[1] in (0x30, 0x31) || return 0
+    length(bytes) == 1 || bytes[2] == 0x2e || return 0
+    weight = bytes[1] == 0x31 ? 1000 : 0
+    for i in 3:length(bytes)
+        0x30 <= bytes[i] <= 0x39 || return 0
+        weight += (Int(bytes[i]) - 0x30) * (100, 10, 1)[i - 2]
     end
-    return coding, weight
+    return weight <= 1000 ? weight : 0
 end
 
 # Whether a client can read gzip and does not prefer the plain form. An entry for
 # gzip wins over `*`. A request without Accept-Encoding gets the plain form,
 # because clients that leave it out often cannot decompress.
 function _accepts_gzip(headers::Headers)::Bool
-    gzip = -1.0
-    identity = -1.0
-    other = -1.0
+    gzip = identity = other = -1
     for (name, value) in headers
         _ascii_equal_fold(name, "Accept-Encoding") || continue
         for entry in eachsplit(value, ',')
-            coding, weight = _coding_and_weight(entry)
-            if coding == "gzip" || coding == "x-gzip"
+            delim = findfirst(';', entry)
+            coding = _strip_ows(delim === nothing ? entry : SubString(entry, 1, prevind(entry, delim)))
+            weight = delim === nothing ? 1000 : _encoding_weight(SubString(entry, delim + 1))
+            if _ascii_equal_fold(coding, "gzip") || _ascii_equal_fold(coding, "x-gzip")
                 gzip = max(gzip, weight)
-            elseif coding == "identity"
-                identity = weight
+            elseif _ascii_equal_fold(coding, "identity")
+                identity = max(identity, weight)
             elseif coding == "*"
-                other = weight
+                other = max(other, weight)
             end
         end
     end
@@ -80,20 +75,33 @@ function _accepts_gzip(headers::Headers)::Bool
     return gzip > 0 && gzip >= identity
 end
 
-# Whether a client that accepts gzip gets this response compressed.
-function _compressible_response(response::Response, min_length::Int64)::Bool
-    body = response.body
-    body isa EmptyBody && return false
-    # The length of a streamed body may be unknown.
-    n = response.content_length
-    0 <= n < min_length && return false
-    body isa Union{String,AbstractVector{UInt8},BytesBody} && n > _GZIP_MAX_BUFFERED_BYTES && return false
-    # Part of a representation (206) has to stay the part that was asked for.
-    (_body_allowed_for_status(response.status) && response.status != 206) || return false
+# Keep the original bytes when the handler has supplied an integrity check.
+function _has_integrity_fields(fields::Headers)::Bool
+    return haskey(fields, "Content-Digest") || haskey(fields, "Repr-Digest") ||
+           haskey(fields, "Digest") || haskey(fields, "Content-MD5") ||
+           haskey(fields, "Signature") || haskey(fields, "Signature-Input")
+end
+
+# A cache needs the same Vary on a partial response or a revalidation as on
+# the full response, even when the handler omitted its type or size.
+function _varies_by_encoding(request::Request, response::Response, min_length::Int64, metadata_only::Bool)::Bool
+    status = response.status
+    status == 205 && return false
+    request.method == "CONNECT" && 200 <= status < 300 && return false
+    status == 304 || _body_allowed_for_status(status) || return false
     headers = response.headers
-    hasheader(headers, "Content-Encoding") && return false
+    if !metadata_only && status != 206
+        _response_has_body(response) || return false
+        0 < response.content_length < min_length && return false
+        _compat_body_length(response.body) > _GZIP_MAX_BUFFERED_BYTES && return false
+        haskey(headers, "Content-Range") && return false
+    end
+    media = header(headers, "Content-Type", "")
+    ((metadata_only || status == 206) && isempty(media)) || _compressible_media_type(media) || return false
+    haskey(headers, "Content-Encoding") && return false
     headercontains(headers, "Cache-Control", "no-transform") && return false
-    return _compressible_media_type(header(headers, "Content-Type", ""))
+    _has_integrity_fields(headers) && return false
+    return !_has_integrity_fields(response.trailers) && !haskey(response.trailers, "ETag")
 end
 
 # `bytes` as one gzip stream. zlib's bound on the compressed size makes one call
@@ -212,9 +220,12 @@ end
 _gzip_body(body::Union{String,Vector{UInt8}}, ::Int64, level::Int) = _gzip(body, level)
 _gzip_body(body::AbstractVector{UInt8}, ::Int64, level::Int) = _gzip(Vector{UInt8}(body), level)
 function _gzip_body(body::BytesBody, declared_length::Int64, level::Int)
-    bytes = copy(body)
-    0 <= declared_length < length(bytes) && resize!(bytes, declared_length)
-    body_close!(body)
+    n = declared_length < 0 ? length(body) : Int(min(length(body), declared_length))
+    if body.next_index == 1 && n == length(body.data)
+        return _gzip_body(body.data, declared_length, level)
+    end
+    bytes = Vector{UInt8}(undef, n)
+    copyto!(bytes, 1, body.data, body.next_index, n)
     return _gzip(bytes, level)
 end
 _gzip_body(body::AbstractBody, declared_length::Int64, level::Int) = _GzipBody(body, declared_length, level)
@@ -235,7 +246,8 @@ _maybe_gzip_type(::Type{B}) where {B<:BytesBody} = Union{B,Vector{UInt8}}
 
 # A copy of `response` with other headers and another body. The handler may
 # return the same `Response` for many requests, so it is never changed.
-function _response_with_body(response::Response{B}, headers::Headers, body, content_length::Int64) where {B}
+function _response_with_body(response::Response{B}, headers::Headers,
+                             body=response.body, content_length::Int64=response.content_length) where {B}
     return Response{_maybe_gzip_type(B)}(
         response.status, response.reason, headers, response.trailers, body, content_length,
         response.proto_major, response.proto_minor, response.close, response.request,
@@ -244,21 +256,32 @@ function _response_with_body(response::Response{B}, headers::Headers, body, cont
 end
 
 function _compress_response(request::Request, response::Response, min_length::Int64, level::Int)
-    _compressible_response(response, min_length) ||
-        return _response_with_body(response, response.headers, response.body, response.content_length)
-    # A body that was sent before, or that has another length than declared.
-    _check_response_body_unsent(response, request)
+    metadata_only = response.status == 304 || (request.method == "HEAD" && !_response_has_body(response))
+    _varies_by_encoding(request, response, min_length, metadata_only) || return _response_with_body(response, response.headers)
     headers = copy(response.headers)
-    # A cache must keep the compressed and the plain form apart.
+    n = response.content_length
+    if n < 0 && !metadata_only && haskey(headers, "Content-Length") && !haskey(headers, "Transfer-Encoding")
+        n = try
+            _parse_content_length(headers)
+        catch
+            _close_response_body!(response)
+            rethrow()
+        end
+        (n == 0 || n < min_length) && return _response_with_body(response, response.headers)
+    end
     _add_vary!(headers, "Accept-Encoding")
-    _accepts_gzip(request.headers) ||
-        return _response_with_body(response, headers, response.body, response.content_length)
-    setheader(headers, "Content-Encoding", "gzip")
+    (response.status == 206 || !_accepts_gzip(request.headers)) && return _response_with_body(response, headers)
+    # Byte ranges, length and a strong ETag describe the bytes of the plain form.
     removeheader(headers, "Content-Length")
-    # Byte ranges and a strong ETag describe the bytes of the plain form.
     removeheader(headers, "Accept-Ranges")
-    etag = header(headers, "ETag", "")
+    etag = _header_etag(headers)
     isempty(etag) || startswith(etag, "W/") || setheader(headers, "ETag", "W/" * etag)
-    body = _gzip_body(response.body, response.content_length, level)
+    # A 304 or a HEAD without the GET body cannot tell us its encoded size.
+    if metadata_only
+        return _response_with_body(response, headers, response.body, Int64(-1))
+    end
+    _check_response_body_unsent(response, request)
+    setheader(headers, "Content-Encoding", "gzip")
+    body = _gzip_body(response.body, n, level)
     return _response_with_body(response, headers, body, _compat_body_length(body))
 end

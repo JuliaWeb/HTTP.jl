@@ -284,9 +284,9 @@ filter or route with a package such as LoggingExtras.jl.
 
 ### Compression
 
-`HTTP.Handlers.compression_middleware` sends the text that a handler returns
-gzip-compressed to clients that accept gzip. JSON, HTML, CSS and JavaScript
-often shrink to a fifth of their size or less:
+Wrap a request handler with `HTTP.Handlers.compression_middleware` to send
+gzip-compressed responses to clients that accept gzip. This works for JSON,
+HTML, CSS, JavaScript and other text formats.
 
 ```julia
 using HTTP
@@ -294,16 +294,16 @@ using HTTP
 server = HTTP.serve!(HTTP.Handlers.compression_middleware(router), "127.0.0.1", 8080)
 ```
 
-The response's `Content-Type` decides, so set it. Images, small responses
-(`min_length`, 1024 bytes by default), partial content and server-sent events
-are sent as they are, and so is a response that already has a
-`Content-Encoding`. To leave one response alone, give it
-`Cache-Control: no-transform`; do that for a page that contains both a secret
-and text that someone else can choose, because its compressed size can reveal
-the secret.
+Set the response's `Content-Type` so the middleware can select a format.
+It skips most images, partial content, server-sent events and responses with
+a content encoding, digest or signature. It also skips responses whose known
+size is below `min_length` (1024 bytes by default). Compression starts
+immediately for streams of unknown size. Files served by [`HTTP.fileserver`](@ref)
+are compressed as they are sent when their type and size qualify.
 
-It also compresses the files of `HTTP.fileserver`, described below, while they
-are sent.
+To skip compression for a response, give it `Cache-Control: no-transform`.
+Use this for a page that contains both a secret and text that someone else
+can choose, because its compressed size can reveal the secret.
 
 ## Static Files
 

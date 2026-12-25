@@ -65,6 +65,8 @@ end
     body = HT.BytesBody(Vector{UInt8}("skipped" * _TEXT))
     HT.body_read!(body, Vector{UInt8}(undef, 7))
     @test _gunzip(_compress(_text_response(body)).body) == _TEXT
+    @test !HT.body_closed(body)
+    @test body.next_index == 8
 
     smallest = _compress(_text_response(); level = 9)
     fastest = _compress(_text_response(); level = 1)
@@ -80,11 +82,16 @@ end
         HT.Response(200, _TEXT; headers = ["Content-Type" => "image/png"]),
         HT.Response(200, _TEXT; headers = ["Content-Type" => "text/event-stream"]),
         _text_response(; headers = ["Content-Encoding" => "br"]),
+        _text_response(; headers = ["Content-Encoding" => "", "X-Other" => "1", "Content-Encoding" => "br"]),
         _text_response(; headers = ["Cache-Control" => "no-store, no-transform"]),
-        _text_response(; status = 206, headers = ["Content-Range" => "bytes 0-4499/9000"]),
-        HT.Response(304; headers = ["Content-Type" => "text/plain"]),
+        _text_response(; headers = ["Content-Range" => "bytes 0-4499/9000"]),
+        _text_response(; status = 205),
         HT.Response(204; headers = ["Content-Type" => "text/plain"]),
+        HT.Response(200, _TEXT; headers = ["Content-Type" => "text/plain"], trailers = ["Content-Digest" => "checksum"]),
     ]
+    for name in ("Content-Digest", "Repr-Digest", "Digest", "Content-MD5", "Signature", "Signature-Input")
+        push!(left_alone, _text_response(; headers = [name => "value"]))
+    end
     for response in left_alone
         result = _compress(response)
         @test result.status == response.status
@@ -94,6 +101,8 @@ end
     end
     @test _is_gzip(_compress(_text_response("short"); min_length = 5))
     @test !_is_gzip(_compress(_text_response("short"); min_length = 6))
+    @test !_is_gzip(_compress(_text_response(""); min_length = 0))
+    @test !_is_gzip(HT.Handlers.compression_middleware(Returns(_text_response()))(_request(; method = "CONNECT")))
 
     # However many responses are compressed, there are no more types of them than
     # the handler returns. `juliac --trim` depends on it.
@@ -109,11 +118,12 @@ end
 @testset "HTTP compression middleware reads Accept-Encoding" begin
     accepts = [
         "gzip", "GZIP", "x-gzip", "deflate, gzip;q=1.0, *;q=0.5", "br , gzip", "*", "identity;q=0.5, gzip;q=0.5",
-        "gzip;q=0.001", "gzip; q=0.8", "br;q=1, *;q=0.1",
+        "gzip;q=0.001", "gzip; q=0.8", "br;q=1, *;q=0.1", "gzip; Q=1.000", "gzip;q=1.",
     ]
     refuses = [
         nothing, "", "br", "identity", "gzip;q=0", "gzip;q=0.0, *", "*;q=0", "identity, gzip;q=0.5", "gzip;q=2",
-        "gzip;q=high", "gzip;q=", "gzipped", "gzip;q=\xc0\xa0",
+        "gzip;q=high", "gzip;q=", "gzipped", "gzip;q=\xc0\xa0", "gzip;q=1e-1", "gzip;q=0.0001",
+        "gzip;q=1.001", "gzip;q=0;q=1", "gzip;q, *", "identity, gzip;q=0.5, identity;q=0",
     ]
     for accept in accepts
         response = _compress(_text_response(); accept)
@@ -156,11 +166,25 @@ end
     shared = _text_response(; headers = ["ETag" => "\"abc\"", "Vary" => "Origin"])
     before = collect(shared.headers)
     handler = HT.Handlers.compression_middleware(Returns(shared))
-    @test _is_gzip(handler(_request()))
-    @test !_is_gzip(handler(_request("br")))
-    @test _gunzip(handler(_request()).body) == _TEXT
+    tasks = map(1:32) do i
+        Threads.@spawn handler(_request(isodd(i) ? "gzip" : "identity"))
+    end
+    for (i, response) in enumerate(fetch.(tasks))
+        @test _is_gzip(response) == isodd(i)
+        @test (isodd(i) ? _gunzip(response.body) : response.body) == _TEXT
+        @test HT.header(response, "ETag") == (isodd(i) ? "W/\"abc\"" : "\"abc\"")
+    end
     @test collect(shared.headers) == before
     @test shared.body == _TEXT
+
+    # A handler may skip building the body for HEAD. Its plain length cannot
+    # be used for a GET that would have been compressed.
+    head = HT.Response(200; headers = ["Content-Type" => "text/plain", "Content-Length" => "4500"], content_length = 4500)
+    result = HT.Handlers.compression_middleware(Returns(head))(_request(; method = "HEAD"))
+    @test HT.header(result, "Vary") == "Accept-Encoding"
+    @test !HT.hasheader(result, "Content-Length")
+    @test result.content_length == -1
+    @test head.content_length == 4500
 end
 
 @testset "HTTP compression middleware compresses streamed bodies" begin
@@ -258,6 +282,12 @@ end
     @test _gunzip(_read_body(_compress(declared(bounded, 4); min_length = 1).body)) == "abcd"
     @test read(io, String) == "ef"
     @test_throws HT.ProtocolError _read_body(_compress(declared(_chunked_body(["abc", "def"]), 7); min_length = 1).body)
+    short = _text_response(_chunked_body(["abc"]); headers = ["Content-Length" => "4"])
+    @test_throws HT.ProtocolError _read_body(_compress(short; min_length = 1).body)
+    @test HT.header(short, "Content-Length") == "4"
+    invalid = _text_response(_chunked_body(["abc"]); headers = ["Content-Length" => "bogus"])
+    @test_throws HT.ParseError _compress(invalid)
+    @test HT.body_closed(invalid.body)
     @test _gunzip(_compress(declared(HT.BytesBody(Vector{UInt8}("abcdef")), 4); min_length = 1).body) == "abcd"
     @test_throws HT.ProtocolError _compress(declared("abcdef", 7); min_length = 1)
 
@@ -301,9 +331,16 @@ end
                 @test _is_gzip(script)
                 @test _gunzip(script.body) == _TEXT
                 @test HT.header(script, "ETag") == "W/\"v1\""
-                @test get("/app.js", ["If-None-Match" => HT.header(script, "ETag")]).status == 304
+                cached = get("/app.js", ["If-None-Match" => HT.header(script, "ETag")])
+                @test cached.status == 304
+                @test HT.header(cached, "Vary") == "Accept-Encoding"
+                @test HT.header(cached, "ETag") == HT.header(script, "ETag")
+                @test isempty(cached.body)
                 part = get("/app.js", ["Range" => "bytes=4-8"])
                 @test part.status == 206
+                @test !_is_gzip(part)
+                @test HT.header(part, "Vary") == "Accept-Encoding"
+                @test HT.header(part, "ETag") == "\"v1\""
                 @test String(part.body) == "quick"
                 photo = get("/photo.png")
                 @test !_is_gzip(photo)

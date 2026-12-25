@@ -8,10 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `HTTP.Handlers.compression_middleware` sends the text that a request handler
-  returns, such as JSON or HTML, gzip-compressed to clients that accept it. It
-  covers streamed bodies too, such as the files of `HTTP.fileserver`, and sets
-  `Vary`, `ETag` and the length to match. ([#654])
+- `HTTP.Handlers.compression_middleware` compresses responses such as JSON and
+  HTML for clients that accept gzip. It also compresses streamed bodies,
+  including files served by `HTTP.fileserver`, and adjusts cache headers and
+  body lengths. ([#654])
 
 ### Fixed
 - A response without `Content-Length` or chunking, such as one to an HTTP/1.0

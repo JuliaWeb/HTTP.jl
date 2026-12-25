@@ -653,25 +653,27 @@ end
 """
     compression_middleware(handler; min_length=1024, level=6) -> handler
 
-Wrap `handler` so that the text it returns is sent gzip-compressed to clients
-that accept gzip.
+Wrap a request handler to compress its responses with gzip. Clients that omit
+`Accept-Encoding`, refuse gzip or prefer `identity` get the original body.
 
-The response's `Content-Type` decides: text, JSON, JavaScript, XML, SVG and
-similar types are compressed, and images, video and archives are not. These are
-also sent as they are:
+The middleware uses `Content-Type` to select text, JSON, JavaScript, XML, SVG
+and similar formats. It skips
 
-- a response with a known length under `min_length` bytes
+- an empty response or one with a known length under `min_length` bytes
 - a response that already has a `Content-Encoding`
 - a response with `Cache-Control: no-transform`
+- a response with a content digest or HTTP message signature
 - partial content (status 206) and server-sent events
 
 Every response that can be compressed gets `Vary: Accept-Encoding`, so a cache
 keeps the two forms apart. Compressing makes a strong `ETag` weak and removes
-`Accept-Ranges`. The `Response` that the handler returned is not changed.
+`Accept-Ranges`. The middleware leaves the handler's response fields intact.
+Responses with strings or byte vectors can be reused across requests.
 
 A streamed body, such as a file from [`fileserver`](@ref HTTP.fileserver), is
 compressed while it is read. Each chunk is flushed, so a client can read what a
-slow source has sent so far.
+slow source has sent so far. Return a fresh stream for each request. A stream
+of unknown length is compressed without waiting to reach `min_length`.
 
 `level` is zlib's compression level, from 1 (fastest) to 9 (smallest). Only
 request handlers are supported.
