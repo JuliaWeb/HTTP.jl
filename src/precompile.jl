@@ -433,17 +433,20 @@ function _precompile_host_resolver_available()::Bool
     end
 end
 
-if _precompile_workload_enabled()
-    try
-        _precompile_trace("enabled")
-        @setup_workload begin
+# Resolving localhost can start a native resolver thread. Honor the
+# PrecompileTools preferences before touching the resolver, including
+# when a standalone image loads HTTP from source.
+@setup_workload begin
+    if _precompile_workload_enabled()
+        try
+            _precompile_trace("enabled")
             @compile_workload begin
                 _run_precompile_workload!()
             end
+        catch err
+            @info "Ignoring an error that occurred during the precompilation workload" exception=(err, catch_backtrace())
         end
-    catch err
-        @info "Ignoring an error that occurred during the precompilation workload" exception=(err, catch_backtrace())
+    else
+        _precompile_trace("disabled")
     end
-else
-    _precompile_trace("disabled")
 end
