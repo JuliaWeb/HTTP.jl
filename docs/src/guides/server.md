@@ -282,6 +282,29 @@ The middleware also wraps stream handlers; their records add the client's
 `peer` address. Every record is in the `:access` log group, so it is easy to
 filter or route with a package such as LoggingExtras.jl.
 
+### Compression
+
+Wrap a request handler with `HTTP.Handlers.compression_middleware` to send
+gzip-compressed responses to clients that accept gzip. This works for JSON,
+HTML, CSS, JavaScript and other text formats.
+
+```julia
+using HTTP
+
+server = HTTP.serve!(HTTP.Handlers.compression_middleware(router), "127.0.0.1", 8080)
+```
+
+Set the response's `Content-Type` so the middleware can select a format.
+It skips most images, partial content, server-sent events and responses with
+a content encoding, digest or signature. It also skips responses whose known
+size is below `min_length` (1024 bytes by default). Compression starts
+immediately for streams of unknown size. Files served by [`HTTP.fileserver`](@ref)
+are compressed as they are sent when their type and size qualify.
+
+To skip compression for a response, give it `Cache-Control: no-transform`.
+Use this for a page that contains both a secret and text that someone else
+can choose, because its compressed size can reveal the secret.
+
 ## Static Files
 
 `HTTP.fileserver(root)` returns a request handler that serves the files under

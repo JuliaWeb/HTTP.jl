@@ -7,61 +7,16 @@
 # carried across messages ("context takeover") or reset per message
 # ("no_context_takeover"), per the negotiated parameters.
 #
-# We drive zlib directly (Zlib_jll): the high-level CodecZlib transcode API
+# We drive zlib directly (http_zlib.jl): the high-level CodecZlib transcode API
 # cannot express Z_SYNC_FLUSH and force-resets the window on every call, neither
-# of which is compatible with RFC 7692.
+# of which is compatible with RFC 7692. Negative window bits select raw DEFLATE.
 
-using Zlib_jll: libz
+using ..HTTP: _ZStream, _Z_OK, _Z_STREAM_END, _Z_STREAM_ERROR, _Z_BUF_ERROR, _Z_SYNC_FLUSH,
+    _deflate_init!, _deflate!, _deflate_reset!, _deflate_end!,
+    _inflate_init!, _inflate!, _inflate_reset!, _inflate_end!,
+    _inflate_get_dictionary!, _inflate_set_dictionary!
 
-# z_stream, mirroring zlib's layout (see zlib.h). Field order/types are ABI; a
-# round-trip test guards against drift.
-mutable struct _ZStream
-    next_in::Ptr{UInt8}
-    avail_in::Cuint
-    total_in::Culong
-    next_out::Ptr{UInt8}
-    avail_out::Cuint
-    total_out::Culong
-    msg::Ptr{UInt8}
-    state::Ptr{Cvoid}
-    zalloc::Ptr{Cvoid}
-    zfree::Ptr{Cvoid}
-    opaque::Ptr{Cvoid}
-    data_type::Cint
-    adler::Culong
-    reserved::Culong
-end
-_ZStream() = _ZStream(C_NULL, 0, 0, C_NULL, 0, 0, C_NULL, C_NULL, C_NULL, C_NULL, C_NULL, 0, 0, 0)
-
-const _Z_OK = Cint(0)
-const _Z_STREAM_END = Cint(1)
-const _Z_BUF_ERROR = Cint(-5)
-const _Z_NO_FLUSH = Cint(0)
-const _Z_SYNC_FLUSH = Cint(2)
-const _Z_DEFLATED = Cint(8)
 const _PMCE_TRAILER = UInt8[0x00, 0x00, 0xff, 0xff]
-
-_zlib_version() = unsafe_string(ccall((:zlibVersion, libz), Ptr{UInt8}, ()))
-
-# Negative windowBits selects raw DEFLATE (no header/checksum), exactly what
-# RFC 7692 requires. memLevel 8 / strategy 0 are zlib defaults.
-_deflate_init!(z::_ZStream, level::Integer, windowbits::Integer) =
-    ccall((:deflateInit2_, libz), Cint,
-        (Ref{_ZStream}, Cint, Cint, Cint, Cint, Cint, Cstring, Cint),
-        z, level, _Z_DEFLATED, -windowbits, 8, 0, _zlib_version(), sizeof(_ZStream))
-_deflate!(z::_ZStream, flush::Integer) = ccall((:deflate, libz), Cint, (Ref{_ZStream}, Cint), z, flush)
-_deflate_reset!(z::_ZStream) = ccall((:deflateReset, libz), Cint, (Ref{_ZStream},), z)
-_deflate_end!(z::_ZStream) = ccall((:deflateEnd, libz), Cint, (Ref{_ZStream},), z)
-_inflate_init!(z::_ZStream, windowbits::Integer) =
-    ccall((:inflateInit2_, libz), Cint, (Ref{_ZStream}, Cint, Cstring, Cint),
-        z, -windowbits, _zlib_version(), sizeof(_ZStream))
-_inflate!(z::_ZStream, flush::Integer) = ccall((:inflate, libz), Cint, (Ref{_ZStream}, Cint), z, flush)
-_inflate_reset!(z::_ZStream) = ccall((:inflateReset, libz), Cint, (Ref{_ZStream},), z)
-_inflate_get_dictionary!(z::_ZStream, dict::Vector{UInt8}, len::Ref{Cuint}) =
-    ccall((:inflateGetDictionary, libz), Cint, (Ref{_ZStream}, Ptr{UInt8}, Ref{Cuint}), z, dict, len)
-_inflate_set_dictionary!(z::_ZStream, dict::Vector{UInt8}, len::Integer) =
-    ccall((:inflateSetDictionary, libz), Cint, (Ref{_ZStream}, Ptr{UInt8}, Cuint), z, dict, len)
-_inflate_end!(z::_ZStream) = ccall((:inflateEnd, libz), Cint, (Ref{_ZStream},), z)
 
 # Negotiated permessage-deflate parameters (RFC 7692 §7.1). Window bits are the
 # zlib-usable range 9..15 (a peer offering 8 is rejected during negotiation).
@@ -89,9 +44,9 @@ function PMCEContext(params::PMCEParams, is_client::Bool)
     deflate_no_takeover = is_client ? params.client_no_context_takeover : params.server_no_context_takeover
     inflate_no_takeover = is_client ? params.server_no_context_takeover : params.client_no_context_takeover
     deflater = _ZStream()
-    _deflate_init!(deflater, -1, deflate_bits) == _Z_OK || error("permessage-deflate: deflateInit2 failed")
+    _deflate_init!(deflater, -1, -deflate_bits) == _Z_OK || error("permessage-deflate: deflateInit2 failed")
     inflater = _ZStream()
-    _inflate_init!(inflater, 15) == _Z_OK || begin
+    _inflate_init!(inflater, -15) == _Z_OK || begin
         _deflate_end!(deflater)
         error("permessage-deflate: inflateInit2 failed")
     end
@@ -120,7 +75,7 @@ function pmce_compress!(ctx::PMCEContext, payload::AbstractVector{UInt8})::Vecto
         while true
             z.next_out = pointer(buf)
             z.avail_out = length(buf) % Cuint
-            _deflate!(z, _Z_SYNC_FLUSH) == Cint(-2) && error("permessage-deflate: deflate stream error")
+            _deflate!(z, _Z_SYNC_FLUSH) == _Z_STREAM_ERROR && error("permessage-deflate: deflate stream error")
             produced = length(buf) - Int(z.avail_out)
             produced > 0 && append!(out, @view buf[1:produced])
             z.avail_out != 0 && break
