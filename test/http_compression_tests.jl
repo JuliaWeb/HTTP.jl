@@ -1,5 +1,6 @@
 using Test
 using HTTP
+using Random: Xoshiro
 
 const HT = HTTP
 
@@ -207,11 +208,16 @@ end
         HT._inflate_end!(inflater)
     end
 
-    # Bytes that do not shrink fill the output buffer more than once per chunk.
-    noise = [string(hash((i, j)); base = 62) for i in 1:40, j in 1:400]
-    pieces = [join(noise[i, :]) for i in 1:40]
-    response = _compress(_text_response(_chunked_body(pieces)))
-    @test _gunzip(_read_body(response.body)) == join(pieces)
+    # Incompressible chunks can fill the output buffer before the flush ends.
+    noise = rand(Xoshiro(123), UInt8, 2 * HT._GZIP_CHUNK_BYTES)
+    for declared_length in (-1, sizeof(noise))
+        io = IOBuffer(noise)
+        source = HT.CallbackBody(dst -> readbytes!(io, dst), () -> close(io))
+        response = HT.Response(200, source; headers = ["Content-Type" => "text/plain"], content_length = declared_length)
+        body = _compress(response).body
+        @test _gunzip(_read_body(body, 137)) == String(copy(noise))
+        @test !isopen(io)
+    end
 
     # Closing early closes the source and ends the body.
     closed = Ref(0)
@@ -221,12 +227,36 @@ end
     HT.body_close!(response.body)
     @test closed[] == 1
     @test HT.body_read!(response.body, Vector{UInt8}(undef, 4)) == 0
-    finalize(response.body)
+    finalize(response.body.z)
+    @test response.body.z.state == C_NULL
+
+    # A close from another task can unblock a pending read. The data returned
+    # by that read must not start a new gzip member or finish a partial one.
+    reading = Base.Event()
+    released = Base.Event()
+    closes = Threads.Atomic{Int}(0)
+    source = HT.CallbackBody(() -> (Threads.atomic_add!(closes, 1); notify(released))) do dst
+        notify(reading)
+        wait(released)
+        dst[1] = 0x41
+        return 1
+    end
+    interrupted = _compress(_text_response(source)).body
+    reader = Threads.@spawn HT.body_read!(interrupted, Vector{UInt8}(undef, 64))
+    wait(reading)
+    @sync for _ in 1:8
+        Threads.@spawn HT.body_close!(interrupted)
+    end
+    @test fetch(reader) == 0
+    @test closes[] == 1
 
     # A declared length still has to be right, although it is not sent.
     declared(body, n) = HT.Response(200, body; headers = ["Content-Type" => "text/plain"], content_length = n)
     @test _gunzip(_read_body(_compress(declared(_chunked_body(["abc", "def"]), 6); min_length = 1).body)) == "abcdef"
-    @test _gunzip(_read_body(_compress(declared(_chunked_body(["abc", "def"]), 4); min_length = 1).body)) == "abcd"
+    io = IOBuffer("abcdef")
+    bounded = HT.CallbackBody(dst -> readbytes!(io, dst), () -> nothing)
+    @test _gunzip(_read_body(_compress(declared(bounded, 4); min_length = 1).body)) == "abcd"
+    @test read(io, String) == "ef"
     @test_throws HT.ProtocolError _read_body(_compress(declared(_chunked_body(["abc", "def"]), 7); min_length = 1).body)
     @test _gunzip(_compress(declared(HT.BytesBody(Vector{UInt8}("abcdef")), 4); min_length = 1).body) == "abcd"
     @test_throws HT.ProtocolError _compress(declared("abcdef", 7); min_length = 1)

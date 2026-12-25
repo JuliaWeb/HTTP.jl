@@ -121,10 +121,8 @@ const _GZIP_CHUNK_BYTES = 64 * 1024
 # A streamed body, compressed while it is read. Every chunk that the source gives
 # is flushed, so a client can read what a slow source has produced so far.
 #
-# `z` holds about 256 KiB outside Julia's memory from the first read until the
-# end of the source. Only `body_read!` touches it: a body can be closed by
-# another task than the one reading it, and the finalizer frees what an unread
-# rest leaves behind.
+# Only the reader uses zlib. Another task can close the source to interrupt a
+# read, so a finalizer on the zlib stream frees it if the reader stops early.
 mutable struct _GzipBody{B<:AbstractBody} <: AbstractBody
     source::B
     # How much of a declared length the source still has to give, or -1.
@@ -136,31 +134,18 @@ mutable struct _GzipBody{B<:AbstractBody} <: AbstractBody
     # The compressed bytes that were not read yet: output[next:last].
     next::Int
     last::Int
-    started::Bool
-    # The last call filled `output`, so zlib has more for the same input.
-    more::Bool
-    source_ended::Bool
     ended::Bool
     @atomic closed::Bool
 end
 
 function _GzipBody(source::B, declared_length::Int64, level::Int) where {B<:AbstractBody}
-    body = _GzipBody{B}(source, declared_length, level, _ZStream(), UInt8[], UInt8[], 1, 0, false, false, false, false, false)
-    finalizer(_free_gzip_stream!, body)
-    return body
-end
-
-# Does nothing for a stream that was never set up or that was freed before.
-function _free_gzip_stream!(body::_GzipBody)::Nothing
-    _deflate_end!(body.z)
-    return nothing
+    return _GzipBody{B}(source, declared_length, level, _ZStream(), UInt8[], UInt8[], 1, 0, false, false)
 end
 
 body_closed(body::_GzipBody)::Bool = @atomic :acquire body.closed
 
 function body_close!(body::_GzipBody)::Nothing
-    body_closed(body) && return nothing
-    @atomic :release body.closed = true
+    (@atomicswap :acquire_release body.closed = true) && return nothing
     body_close!(body.source)
     return nothing
 end
@@ -168,37 +153,42 @@ end
 # Compress the next chunk of the source into `output`.
 function _compress_chunk!(body::_GzipBody)::Nothing
     z = body.z
-    if !body.started
+    if z.state == C_NULL
         _deflate_init!(z, body.level, _GZIP_WINDOW_BITS) == _Z_OK || error("gzip: deflateInit2 failed")
-        body.started = true
+        finalizer(_deflate_end!, z)
         resize!(body.input, _GZIP_CHUNK_BYTES)
         resize!(body.output, _GZIP_CHUNK_BYTES)
     end
     input = body.input
     output = body.output
-    if !body.more && !body.source_ended
-        n = body.remaining == 0 ? 0 : body_read!(body.source, input)
-        if body.remaining >= 0
-            n == 0 && body.remaining > 0 && throw(ProtocolError("body ended before expected Content-Length bytes were read"))
-            n = Int(min(n, body.remaining))
+    # A full output buffer requires another call with the same input and flush.
+    if body.last < length(output) && body.remaining != 0
+        # Never consume bytes past the declared end, even on the last read.
+        0 < body.remaining < length(input) && resize!(input, Int(body.remaining))
+        n = body_read!(body.source, input)
+        body_closed(body) && return nothing
+        0 <= n <= length(input) || throw(ProtocolError("invalid response body byte count"))
+        if n == 0
+            body.remaining > 0 && throw(ProtocolError("body ended before expected Content-Length bytes were read"))
+            body.remaining = 0
+        elseif body.remaining > 0
             body.remaining -= n
         end
-        body.source_ended = n == 0
         z.next_in = pointer(input)
         z.avail_in = n % Cuint
     end
     code = GC.@preserve input output begin
         z.next_out = pointer(output)
         z.avail_out = length(output) % Cuint
-        _deflate!(z, body.source_ended ? _Z_FINISH : _Z_SYNC_FLUSH)
+        _deflate!(z, body.remaining == 0 ? _Z_FINISH : _Z_SYNC_FLUSH)
     end
-    code == _Z_STREAM_ERROR && error("gzip: deflate failed")
+    (code == _Z_OK || code == _Z_STREAM_END || (code == _Z_BUF_ERROR && body.remaining != 0)) ||
+        error("gzip: deflate failed ($code)")
     body.next = 1
     body.last = length(output) - Int(z.avail_out)
-    body.more = z.avail_out == 0
     if code == _Z_STREAM_END
         body.ended = true
-        _free_gzip_stream!(body)
+        _deflate_end!(z)
     end
     return nothing
 end
@@ -211,6 +201,7 @@ function body_read!(body::_GzipBody, dst::Vector{UInt8})::Int
             return 0
         end
         _compress_chunk!(body)
+        body_closed(body) && return 0
     end
     n = min(length(dst), body.last - body.next + 1)
     copyto!(dst, 1, body.output, body.next, n)
