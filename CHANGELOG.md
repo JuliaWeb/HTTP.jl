@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `HTTP.Handlers.compression_middleware` sends the text that a request handler
+  returns, such as JSON or HTML, gzip-compressed to clients that accept it. It
+  covers streamed bodies too, such as the files of `HTTP.fileserver`, and sets
+  `Vary`, `ETag` and the length to match. ([#654])
+
 ### Fixed
 - A response without `Content-Length` or chunking, such as one to an HTTP/1.0
   request, whose body fails partway now ends with a connection reset instead
@@ -1681,6 +1687,7 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#640]: https://github.com/JuliaWeb/HTTP.jl/issues/640
 [#647]: https://github.com/JuliaWeb/HTTP.jl/issues/647
 [#648]: https://github.com/JuliaWeb/HTTP.jl/issues/648
+[#654]: https://github.com/JuliaWeb/HTTP.jl/issues/654
 [#666]: https://github.com/JuliaWeb/HTTP.jl/issues/666
 [#674]: https://github.com/JuliaWeb/HTTP.jl/issues/674
 [#675]: https://github.com/JuliaWeb/HTTP.jl/issues/675

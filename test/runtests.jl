@@ -71,6 +71,7 @@ test_files = [
     "http_forms_tests.jl",
     "http_multipart_tests.jl",
     "http_handlers_tests.jl",
+    "http_compression_tests.jl",
     "http_websocket_codec_tests.jl",
     "http_websocket_pmce_tests.jl",
     "public_api_tests.jl",

@@ -59,6 +59,8 @@ include("http_server_files.jl")
 include("http_server_streams.jl")
 include("http2_server.jl")
 include("http_stream.jl")
+include("http_zlib.jl")
+include("http_compression.jl")
 include("http_handlers.jl")
 using .Handlers
 include("http_sse.jl")
