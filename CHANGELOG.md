@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including files served by `HTTP.fileserver`, and adjusts cache headers and
   body lengths. ([#654])
 
+### Changed
+- Servers use less CPU and memory per HTTP/1 request. A complete, ordinary
+  request head is read in one pass, small responses are built in one buffer, and
+  a request makes its cancellation storage only when something uses it.
+
 ### Fixed
 - A response without `Content-Length` or chunking, such as one to an HTTP/1.0
   request, whose body fails partway now ends with a connection reset instead

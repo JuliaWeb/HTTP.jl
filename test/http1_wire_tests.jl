@@ -709,3 +709,76 @@ end
     @test parsed.method == "CONNECT"
     @test parsed.host == "origin.example:443"
 end
+
+# What a parsed request says, plus the bytes left after its head.
+function _head_fields(request, rest)
+    return (request.method, request.target, Int(request.proto_major), Int(request.proto_minor),
+        collect(request.headers), request.host, max(request.content_length, 0), request.close, rest)
+end
+
+@testset "HTTP/1 one-pass request head agrees with the line parser" begin
+    listener = Reseau.TCP.listen(Reseau.TCP.loopback_addr(0))
+    conn = Reseau.TCP.connect(Reseau.TCP.addr(listener))
+    try
+        # The one-pass result, or `nothing` if it leaves the head to the line parser.
+        function scan(bytes)
+            reader = HT._ConnReader(copy(bytes), 1, length(bytes), conn)
+            head = HT._scan_head(reader, 64 * 1024, 1024 * 1024)
+            if head === nothing
+                reader.next == 1 || error("a refused head was consumed")
+                return nothing
+            end
+            return _head_fields(HT._scanned_request(head, HT.EmptyBody()), bytes[head.next:end])
+        end
+        function read_lines(bytes)
+            io = IOBuffer(copy(bytes))
+            request = try
+                HT.read_request(io)
+            catch err
+                err isa Union{HT.ProtocolError,HT.ParseError,EOFError} || rethrow()
+                return nothing
+            end
+            return _head_fields(request, read(io))
+        end
+        heads = [
+            "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            "GET /a?b=c HTTP/1.1\r\nhost: example.com:80\r\nUser-Agent: x\r\naccept: */*\r\n\r\nGET /",
+            "POST /p HTTP/1.1\r\nHost: [::1]:8080\r\nContent-Length: 5\r\nContent-Type: a/b\r\n\r\nhello",
+            "DELETE /d HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, close\r\nX-A: 1\r\nX-B:\t2 \r\n\r\n",
+            "OPTIONS /o HTTP/1.1\r\nHost: a\r\nCookie: a=1\r\nX: 1\r\nCookie: b=2\r\n\r\n",
+            "PUT /t HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "PATCH /l HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx",
+            "HEAD /h HTTP/1.1\r\nHost: a\r\nX-A: 1\r\nx-a: 2\r\n\r\n",
+        ]
+        foreach(1:4) do i
+            @test scan(codeunits(heads[i])) !== nothing
+        end
+        accepted = 0
+        mismatches = String[]
+        function check(bytes)
+            scanned = scan(bytes)
+            scanned === nothing && return
+            accepted += 1
+            scanned == read_lines(bytes) || push!(mismatches, String(copy(bytes)))
+        end
+        for head in heads
+            bytes = collect(codeunits(head))
+            foreach(n -> check(bytes[1:n]), 0:length(bytes))
+            for i in eachindex(bytes)
+                check(deleteat!(copy(bytes), i))
+                for b in b"\0\t\n\r ,:/09aZ\x7f\x80\xff"
+                    changed = copy(bytes)
+                    changed[i] = b
+                    check(changed)
+                    check(insert!(copy(bytes), i, b))
+                end
+            end
+        end
+        @test accepted > 1000
+        @test isempty(mismatches)
+        isempty(mismatches) || @info "one-pass and line parsers disagree" length(mismatches) first(mismatches, 5)
+    finally
+        close(conn)
+        close(listener)
+    end
+end

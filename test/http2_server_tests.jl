@@ -670,7 +670,7 @@ end
         _write_h2_server_request_headers!(conn::NC.Conn, HT.Encoder(), UInt32(1), address, "/proxy")
         context = take!(contexts)
         # The proxied request is in flight once it registers its cancel callback.
-        while lock(() -> isempty(context.cancel_callbacks), context.cancel_callbacks_lock)
+        while lock(() -> isempty(HT._cancel_callbacks!(context).list), HT._cancel_callbacks!(context).lock)
             yield()
         end
         upstream_conn = lock(() -> only(only(values(client.h2_conns))), client.h2_lock)

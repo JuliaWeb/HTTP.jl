@@ -214,7 +214,7 @@ end
         @test err isa HT.CanceledError
         @test err isa HT.CanceledError && err.message == "user gave up"
         @test lock(() -> HT._conn_slots_locked(transport, plan.pool_key) == 0, transport.lock)
-        @test isempty(ctx.cancel_callbacks)
+        @test isempty(HT._cancel_callbacks!(ctx).list)
 
         # A context canceled before the wait fails it at once; a waiter already
         # handed a slot to dial keeps it.
@@ -227,7 +227,7 @@ end
         waiter = HT._ConnWaiter(plan.pool_key)
         @atomic :release waiter.state = HT._CONN_WAITER_DIAL
         @test HT._wait_for_conn!(transport, waiter, Int64(0), ctx) === :dial
-        @test isempty(ctx.cancel_callbacks)
+        @test isempty(HT._cancel_callbacks!(ctx).list)
         _wait_task!(server_task)
     finally
         held === nothing || HT._close_owned_conn!(transport, held::HT.Conn)
@@ -1088,7 +1088,7 @@ end
             notify(release_body)
             wait(body_closed)
             @test close_count[] == 1
-            @test isempty(context.cancel_callbacks)
+            @test isempty(HT._cancel_callbacks!(context).list)
             @test isempty(transport.conns_per_host)
             fetch(peer)
         finally
