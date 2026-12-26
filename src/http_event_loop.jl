@@ -193,17 +193,18 @@ function resume!(f::F, server, c) where {F}
     finally
         keep || HTTP._finalize_server_conn!(server, tracked)
     end
-    keep && HTTP._serve_h1_conn!(server, tracked, tracked.conn::TCP.Conn, false, true)
+    keep && HTTP._serve_h1_conn!(server, tracked, tracked.conn::TCP.Conn, false, nothing, true)
     return nothing
 end
 
 function response_task(server, c, request, response)
-    return @task resume!(server, c) do tracked
+    return @task begin
+        tracked = c.tracked
         if tracked === nothing
             response isa HTTP.Response && HTTP._close_response_body!(response)
-            return false
+        else
+            HTTP._serve_h1_conn!(server, tracked, tracked.conn::TCP.Conn, false, (request, response))
         end
-        HTTP._write_handler_response!(server, tracked, request, request, response, UInt8[])
     end
 end
 
