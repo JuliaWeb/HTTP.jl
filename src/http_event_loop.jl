@@ -203,7 +203,11 @@ function response_task(server, c, request, response)
         if tracked === nothing
             response isa HTTP.Response && HTTP._close_response_body!(response)
         else
-            HTTP._serve_h1_conn!(server, tracked, tracked.conn::TCP.Conn, false, (request, response))
+            # Only the request metadata is needed to write the response. A
+            # buffered BytesBody would widen the reader's request union beyond
+            # the types that juliac can dispatch statically.
+            metadata = HTTP._stream_request_metadata(request)
+            HTTP._serve_h1_conn!(server, tracked, tracked.conn::TCP.Conn, false, (metadata, response))
         end
     end
 end

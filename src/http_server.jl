@@ -200,6 +200,9 @@ function Server(;
     )
 end
 
+# Keep platform-specific calls unreachable in trimmed non-Linux binaries.
+@inline _uses_event_loop(server::Server) = _EVENT_LOOP_SUPPORTED && server.loop !== nothing
+
 # A connection task runs in the world age of the task that started the server,
 # so methods defined later, such as a route registered on a running `Router`,
 # are visible to the handler only through `Base.invokelatest`.
@@ -210,7 +213,7 @@ end
 # exceptions. Task-local dictionaries instead live for the life of the task.
 # Isolate them on reused runners and on connections handed to the HTTP/1 reader.
 @inline function _call_request_handler(server::Server, x::Request)
-    server.loop === nothing && return _call_handler(server, x)
+    !_uses_event_loop(server) && return _call_handler(server, x)
     task = current_task()
     storage = task.storage
     task.storage = nothing
@@ -846,7 +849,7 @@ connection, including those with requests in progress.
 """
 function forceclose(server::Server)::Nothing
     _begin_shutdown!(server)
-    if server.loop === nothing
+    if !_uses_event_loop(server)
         _close_listener!(server)
     else
         _stop_loops!(server, Int64(time_ns()))
@@ -880,7 +883,7 @@ function Base.close(server::Server; timeout::Union{Nothing,Real}=nothing)::Nothi
     end
     _server_state(server) == _ServerState.CLOSED && return nothing
     _begin_shutdown!(server)
-    server.loop === nothing ? _close_listener!(server) : _stop_loops!(server, deadline_ns)
+    _uses_event_loop(server) ? _stop_loops!(server, deadline_ns) : _close_listener!(server)
     _request_conn_shutdowns!(server, deadline_ns)
     wait(server)
     poll_s = 0.001
@@ -1346,7 +1349,7 @@ function _serve_conn!(server::Server, tracked::_ServerConn, conn::Union{TCP.Conn
     end
 end
 
-@inline _drain_buffered(server, reader) = server.loop !== nothing && _conn_reader_available(reader) > 0
+@inline _drain_buffered(server, reader) = _uses_event_loop(server) && _conn_reader_available(reader) > 0
 
 # A connection handed over after the handler may already have its first
 # response, or have finished writing it. Keep the writer in this function so
@@ -1599,7 +1602,7 @@ end
 function _start_server_task!(f::F, server::Server)::Server where {F}
     _check_server_startable(server)
     ready = Threads.Event(true)
-    pool = server.loop === nothing ? :interactive : :default
+    pool = _uses_event_loop(server) ? :default : :interactive
     task = Threads.@spawn pool begin
         try
             f(ready)
