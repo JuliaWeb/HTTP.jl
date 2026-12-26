@@ -84,6 +84,7 @@ test_files = [
     "http_client_proxy_tests.jl",
     "http_client_tests.jl",
     "http_server_http1_tests.jl",
+    "http_event_loop_tests.jl",
     "hpack_tests.jl",
     "http2_frame_tests.jl",
     "http2_settings_tests.jl",

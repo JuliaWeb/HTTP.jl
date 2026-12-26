@@ -1,0 +1,283 @@
+module EventLoopTests
+
+using HTTP, Reseau, Test, Logging
+const TCP = Reseau.TCP
+const W = HTTP.WebSockets
+const GET = "GET / HTTP/1.1\r\nHost: x\r\n"
+const FINAL = "Connection: close\r\n\r\n"
+const OK = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+const BIG = repeat("x", 256 * 1024)
+
+connect(server) = TCP.connect(TCP.loopback_addr(HTTP.port(server)))
+
+function exchange(server, bytes)
+    c = connect(server)
+    try
+        isempty(bytes) || write(c, bytes)
+        return String(read(c))
+    finally
+        close(c)
+    end
+end
+
+function withserver(f, handler; kwargs...)
+    s = HTTP.serve!(handler, 0; event_loop=true, kwargs...)
+    try
+        f(s)
+    finally
+        HTTP.forceclose(s)
+        wait(s)
+    end
+end
+
+@static if isdefined(Base, :ScopedValues)
+    const SCOPE = Base.ScopedValues.ScopedValue(:outer)
+    scoped(f) = Base.ScopedValues.with(f, SCOPE => :inner)
+    scope() = SCOPE[]
+else
+    scoped(f) = f()
+    scope() = :outer
+end
+
+function handler(req)
+    req.target == "/throw" && return scoped(() -> error("handler failure"))
+    req.target == "/invalid" && return HTTP.Response(200, ["X-Test" => "a\0b"], "bad")
+    req.target == "/bad" && return nothing
+    req.target == "/close" && return HTTP.Response(200, ["Connection" => "close"], "end")
+    req.target == "/big" && return HTTP.Response(200, BIG)
+    if req.target == "/local"
+        old = get(task_local_storage(), :previous, false)
+        task_local_storage(:previous, true)
+        return HTTP.Response(200, old || scope() !== :outer ? "no" : "ok")
+    end
+    if req.target == "/stream"
+        yield()
+        return HTTP.Response(200, HTTP.BytesBody(b"streamed"); content_length=8)
+    end
+    req.method == "POST" && return HTTP.Response(200, String(req.body))
+    return HTTP.Response(200, "ok")
+end
+
+@testset "Experimental event loop" begin
+    if !HTTP._EVENT_LOOP_SUPPORTED
+        @test_throws ArgumentError HTTP.serve!(handler, 0; event_loop=true)
+        @test_skip HTTP._EVENT_LOOP_SUPPORTED
+    else
+        @testset "HTTP/1 and handover" begin
+            withserver(handler) do s
+                @test isopen(s) && HTTP.port(s) > 0
+                @test exchange(s, GET * FINAL) == OK
+                @test exchange(s, "GET / HTTP/1.0\r\n\r\n") == OK
+                @test endswith(exchange(s, "GET /close HTTP/1.1\r\nHost: x\r\n\r\n"), "end")
+                @test endswith(exchange(s, "HEAD / HTTP/1.1\r\nHost: x\r\n" * FINAL), "\r\n\r\n")
+                @test exchange(s, GET * "\r\n" * GET * FINAL) == OK^2
+                @test exchange(s, GET * FINAL * GET * FINAL) == OK
+                post = "POST / HTTP/1.1\r\nHost: x\r\n"
+                for body in ("ok", BIG)
+                    data = post * "Content-Length: $(length(body))\r\n" * FINAL * body
+                    @test endswith(exchange(s, data), "\r\n\r\n" * body)
+                end
+                @test exchange(s, post * "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n" * GET * FINAL) == OK^2
+                @test startswith(exchange(s, GET * "Expect: unknown\r\n\r\n"), "HTTP/1.1 417")
+                c = connect(s)
+                try
+                    write(c, "POST / HT")
+                    while isempty(HTTP._server_conns(s))
+                        yield()
+                    end
+                    write(c, "TP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+                    interim = "HTTP/1.1 100 Continue\r\n\r\n"
+                    @test String(read(c, sizeof(interim))) == interim
+                    write(c, "ok" * GET * FINAL)
+                    @test String(read(c)) == OK^2
+                finally
+                    close(c)
+                end
+                c = connect(s)
+                try
+                    write(c, "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+                    wire = replace(OK, "2\r\n\r\nok" => "8\r\n\r\nstreamed")
+                    @test String(read(c, sizeof(wire))) == wire
+                    write(c, GET * FINAL)
+                    @test String(read(c)) == OK
+                finally
+                    close(c)
+                end
+                for _ in 1:20
+                    c = connect(s)
+                    write(c, "GET / HT")
+                    close(c)
+                end
+                @test exchange(s, GET * FINAL) == OK
+            end
+        end
+
+        @testset "errors, middleware and request isolation" begin
+            logger = Test.TestLogger()
+            Logging.with_logger(logger) do
+                withserver(HTTP.Handlers.logging_middleware(handler)) do s
+                    c = connect(s)
+                    try
+                        for _ in 1:12
+                            write(c, "GET /local HTTP/1.1\r\nHost: x\r\n\r\n")
+                            @test String(read(c, sizeof(OK))) == OK
+                        end
+                    finally
+                        close(c)
+                    end
+                    for path in ("throw", "invalid", "bad")
+                        @test startswith(exchange(s, "GET /$path HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 500")
+                    end
+                    @test exchange(s, "GET /local HTTP/1.1\r\nHost: x\r\n" * FINAL) == OK
+                end
+            end
+            @test count(r -> r.group == :access, logger.logs) == 16
+            @test any(r -> r.message == "server handler error" && r.kwargs[:target] == "/throw", logger.logs)
+        end
+
+        @testset "deadlines and limits" begin
+            withserver(handler; max_header_bytes=48, max_body_bytes=1) do s
+                @test startswith(exchange(s, GET * "X: $(repeat("a", 100))\r\n\r\n"), "HTTP/1.1 431")
+                @test startswith(exchange(s, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok"), "HTTP/1.1 413")
+            end
+            withserver(handler; read_header_timeout_ns=1) do s
+                @test startswith(exchange(s, ""), "HTTP/1.1 408")
+                @test startswith(exchange(s, "GET / HT"), "HTTP/1.1 408")
+            end
+            withserver(handler; read_timeout_ns=1, read_header_timeout=30) do s
+                @test startswith(exchange(s, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\na"), "HTTP/1.1 408")
+            end
+            withserver(handler; idle_timeout_ns=1) do s
+                @test exchange(s, GET * "\r\n") == OK
+            end
+            withserver(handler; write_timeout_ns=1) do s
+                @test isempty(exchange(s, GET * FINAL))
+            end
+        end
+
+        @testset "cleartext HTTP/2, WebSocket and TLS" begin
+            withserver(handler) do s
+                c = connect(s)
+                try
+                    io = IOBuffer()
+                    write(io, HTTP._H2_PREFACE)
+                    HTTP.write_frame!(io, HTTP.SettingsFrame(false, Pair{UInt16,UInt32}[]))
+                    write(c, take!(io))
+                    reader = HTTP._ConnReader(c)
+                    @test !HTTP.read_frame!(reader).ack
+                    @test HTTP.read_frame!(reader).ack
+                finally
+                    close(c)
+                end
+            end
+            s = HTTP.listen!(0; event_loop=true) do stream
+                W.upgrade(stream) do ws
+                    for msg in ws
+                        W.send(ws, msg)
+                    end
+                end
+            end
+            try
+                W.open("ws://127.0.0.1:$(HTTP.port(s))/") do ws
+                    W.send(ws, "hello")
+                    @test W.receive(ws) == "hello"
+                end
+            finally
+                HTTP.forceclose(s)
+            end
+            tls = Reseau.TLS.listen("tcp", "127.0.0.1:0", Reseau.TLS.Config(verify_peer=false,
+                cert_file=joinpath(@__DIR__, "resources", "unittests.crt"),
+                key_file=joinpath(@__DIR__, "resources", "unittests.key")))
+            try
+                @test_throws ArgumentError HTTP.serve!(handler, tls; event_loop=true)
+            finally
+                close(tls)
+            end
+        end
+
+        @testset "a slow reader leaves other clients free to run" begin
+            large = repeat("x", 8 * 1024 * 1024)
+            withserver(req -> HTTP.Response(200, req.target == "/big" ? large : "ok")) do s
+                c = connect(s)
+                try
+                    TCP.set_read_buffer!(c, 4096)
+                    write(c, "GET /big HTTP/1.1\r\nHost: x\r\n" * FINAL)
+                    @test String(read(c, 12)) == "HTTP/1.1 200"
+                    @test exchange(s, GET * FINAL) == OK
+                finally
+                    close(c)
+                end
+            end
+        end
+
+        @testset "takeover and shutdown" begin
+            for _ in 1:8
+                s = HTTP.serve!(handler, TCP.listen(TCP.loopback_addr(0)); event_loop=true)
+                @test exchange(s, GET * FINAL) == OK
+                close(s)
+                close(s)
+                wait(s)
+                @test !isopen(s)
+            end
+            n = 32
+            entered = Channel{Nothing}(n)
+            release = Base.Event()
+            s = HTTP.serve!(0; event_loop=true) do req
+                if req.target == "/wait"
+                    put!(entered, nothing)
+                    wait(release)
+                elseif req.target == "/spin"
+                    for _ in 1:5_000_000
+                        GC.safepoint()
+                    end
+                end
+                HTTP.Response(200, "ok")
+            end
+            clients = [connect(s) for _ in 1:n]
+            try
+                for c in clients
+                    write(c, "GET /wait HTTP/1.1\r\nHost: x\r\n\r\n")
+                end
+                foreach(_ -> take!(entered), clients)
+                @test exchange(s, GET * FINAL) == OK
+                @test exchange(s, "GET /spin HTTP/1.1\r\nHost: x\r\n" * FINAL) == OK
+                closing = Threads.@spawn close(s)
+                while isopen(s)
+                    yield()
+                end
+                notify(release)
+                @test all(c -> String(read(c)) == OK, clients)
+                wait(closing)
+            finally
+                notify(release)
+                foreach(close, clients)
+                HTTP.forceclose(s)
+            end
+
+            for stop in (HTTP.forceclose, s -> close(s; timeout=0))
+                gate = Base.Event()
+                done = Base.Event()
+                s = HTTP.serve!(0; event_loop=true) do req
+                    put!(entered, nothing)
+                    wait(gate)
+                    notify(done)
+                    HTTP.Response(200, "late")
+                end
+                c = connect(s)
+                try
+                    write(c, GET * "\r\n")
+                    take!(entered)
+                    stop(s)
+                    @test isempty(read(c))
+                    notify(gate)
+                    wait(done)
+                finally
+                    notify(gate)
+                    close(c)
+                    HTTP.forceclose(s)
+                end
+            end
+        end
+    end
+end
+end
