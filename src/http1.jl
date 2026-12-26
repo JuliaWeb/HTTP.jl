@@ -1006,6 +1006,15 @@ end
     return nothing
 end
 
+# Append one complete response, leaving the buffer untouched if the general writer is needed.
+function _append_small_reply!(out::Vector{UInt8}, response::Response)::Bool
+    _has_fixed_head(response) && response.content_length <= _BUFFERED_BODY_COALESCE_BYTES || return false
+    _append_fixed_head!(out, response) || return false
+    body = response.body
+    body isa Union{String,Vector{UInt8}} && _append_bytes!(out, body)
+    return true
+end
+
 function _write_response_parts!(io::IO, head::Vector{UInt8}, response::Response, use_chunked::Bool, trailer_values::Headers, allows_body::Bool, buffer::Vector{UInt8}=head)::Nothing
     body = response.body
     if allows_body && !use_chunked && 0 < response.content_length <= _BUFFERED_BODY_COALESCE_BYTES &&
@@ -1246,7 +1255,10 @@ end
 const _MAX_SCANNED_HEADERS = 64
 
 function _scan_head(reader::_ConnReader, max_line_bytes::Int, max_header_bytes::Int)::Union{Nothing,_ScannedHead}
-    buf, start, stop = reader.buf, reader.next, reader.stop
+    return _scan_head(reader.buf, reader.next, reader.stop, max_line_bytes, max_header_bytes)
+end
+
+function _scan_head(buf::Vector{UInt8}, start::Int, stop::Int, max_line_bytes::Int, max_header_bytes::Int)::Union{Nothing,_ScannedHead}
     # The shortest request with a Host header, "GET / HTTP/1.1\r\nHost:\r\n\r\n".
     stop - start + 1 >= 25 || return nothing
     # Limits are per line and for all header lines. A head within both passes.
@@ -1341,6 +1353,20 @@ function _scan_head(reader::_ConnReader, max_line_bytes::Int, max_header_bytes::
         close = has_connection && _should_close_connection(headers, UInt8(1), UInt8(1))
         return _ScannedHead(method, target, headers, host, max(content_length, Int64(0)), close, i)
     end
+end
+
+# Only consume a single complete request. A split message, a pipeline or a
+# protocol switch needs the connection reader with the entire prefix intact.
+function _scan_request(buf::Vector{UInt8}, stop::Int, max_header_bytes::Int, max_body_bytes::Int64)
+    head = _scan_head(buf, 1, stop, _HTTP1_DEFAULT_MAX_LINE_BYTES, max_header_bytes)
+    head === nothing && return nothing
+    size = head.content_length
+    size == stop - head.next + 1 || return nothing
+    max_body_bytes > 0 && size > max_body_bytes && return nothing
+    (hasheader(head.headers, "Expect") || hasheader(head.headers, "Upgrade") ||
+        headercontains(head.headers, "Connection", "upgrade")) && return nothing
+    size == 0 && return _scanned_request(head, EmptyBody())
+    return _scanned_request(head, BytesBody(buf[head.next:stop]))
 end
 
 """

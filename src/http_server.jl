@@ -71,6 +71,23 @@ const _H2_DEFAULT_MAX_CONCURRENT_STREAMS = 100
 # manage large uploads themselves.
 const _SERVER_DEFAULT_MAX_BODY_BYTES = Int64(64 * 1024 * 1024)
 
+const _EVENT_LOOP_SUPPORTED = Sys.islinux() && Sys.ARCH in (:aarch64, :x86_64)
+
+# server.lock protects wakeup descriptor publication and removal. The stop
+# deadline is zero while running. A concurrent close may only shorten it.
+mutable struct _LoopControl
+    const wakeups::Vector{Cint}
+    @atomic stop::Int64
+    @atomic awake::Int
+    @atomic detached::Int
+    const wake::Base.Event
+end
+
+function _check_event_loop(listener=nothing)
+    _EVENT_LOOP_SUPPORTED || throw(ArgumentError("event_loop requires Linux on x86-64 or ARM64"))
+    listener isa TLS.Listener && throw(ArgumentError("event_loop supports plain TCP only, not TLS"))
+end
+
 """
     Server(; network="tcp", address="127.0.0.1:0", handler, stream=false, ...)
 
@@ -80,7 +97,7 @@ waits for the requests in progress to finish, [`forceclose`](@ref) closes every
 connection at once, and `wait(server)` returns when the server stops accepting
 connections.
 
-Server tasks, including handlers, run on Julia's `:interactive` thread pool.
+By default server tasks, including handlers, run on Julia's `:interactive` thread pool.
 Start Julia with at least one interactive thread, such as `--threads=4,1`, so
 that tasks on the default pool that never yield cannot stall the server.
 Without an interactive thread, these tasks run on the default pool.
@@ -94,8 +111,8 @@ preface is served as cleartext HTTP/2; `allow_h2c = false` turns that off. A
 TLS listener offers HTTP/2 when its `TLS.Config` lists `"h2"` in
 `alpn_protocols`.
 
-The constructor takes the keywords of `serve!` with timeouts in nanoseconds
-only; `stream = true` marks `handler` as a stream handler. Start the server with
+The constructor takes the keywords of `serve!` except `event_loop`, with
+timeouts in nanoseconds only; `stream = true` marks `handler` as a stream handler. Start the server with
 `listen!(server)`.
 """
 mutable struct Server{F}
@@ -122,6 +139,7 @@ mutable struct Server{F}
     active_conns::Set{_ServerConn}
     bound_address::Union{Nothing,String}
     bound_port::Int
+    loop::Union{Nothing,_LoopControl}
     @atomic state::_ServerState.T
 end
 
@@ -177,6 +195,7 @@ function Server(;
         Set{_ServerConn}(),
         nothing,
         0,
+        nothing,
         _ServerState.INITIAL,
     )
 end
@@ -186,6 +205,21 @@ end
 # are visible to the handler only through `Base.invokelatest`.
 @inline _call_handler(server, x) =
     server.invokelatest ? Base.invokelatest(_LatestCall(server.handler), x) : server.handler(x)
+
+# ScopedValues unwind with the dynamic extent of the handler, including
+# exceptions. Task-local dictionaries instead live for the life of the task.
+# Isolate them on reused runners and on connections handed to the HTTP/1 reader.
+@inline function _call_request_handler(server::Server, x::Request)
+    server.loop === nothing && return _call_handler(server, x)
+    task = current_task()
+    storage = task.storage
+    task.storage = nothing
+    try
+        return _call_handler(server, x)
+    finally
+        task.storage = storage
+    end
+end
 
 # `juliac --trim` replaces `Base.invokelatest` with a method that only passes its
 # function on. Julia does not specialize such a method on an argument of type
@@ -812,7 +846,13 @@ connection, including those with requests in progress.
 """
 function forceclose(server::Server)::Nothing
     _begin_shutdown!(server)
-    _close_listener!(server)
+    if server.loop === nothing
+        _close_listener!(server)
+    else
+        _stop_loops!(server, Int64(time_ns()))
+        # Wait for the last possible promotion before snapshotting active_conns.
+        wait(server)
+    end
     for tracked in _server_conns(server)
         _close_server_conn!(tracked)
     end
@@ -840,7 +880,7 @@ function Base.close(server::Server; timeout::Union{Nothing,Real}=nothing)::Nothi
     end
     _server_state(server) == _ServerState.CLOSED && return nothing
     _begin_shutdown!(server)
-    _close_listener!(server)
+    server.loop === nothing ? _close_listener!(server) : _stop_loops!(server, deadline_ns)
     _request_conn_shutdowns!(server, deadline_ns)
     wait(server)
     poll_s = 0.001
@@ -1267,7 +1307,7 @@ end
 
 # Pass the accepted socket directly so the task specializes on its transport
 # even though the server tracks both TCP and TLS in the same collection.
-function _serve_conn!(server::Server, tracked::_ServerConn, conn::Union{TCP.Conn,TLS.Conn})::Nothing
+function _serve_conn!(server::Server, tracked::_ServerConn, conn::Union{TCP.Conn,TLS.Conn}, prefix::Union{Nothing,Vector{UInt8}}=nothing)::Nothing
     entered_helper = false
     try
         if conn isa TLS.Conn
@@ -1282,13 +1322,13 @@ function _serve_conn!(server::Server, tracked::_ServerConn, conn::Union{TCP.Conn
             end
             return _serve_h1_conn!(server, tracked, conn::TLS.Conn)
         end
-        use_h2, reader_source = _probe_h2_preface!(server, conn::TCP.Conn)
+        use_h2, reader_source = _probe_h2_preface!(server, conn::TCP.Conn, prefix)
         entered_helper = true
         if use_h2
             return _serve_h2_conn!(server, tracked, reader_source)
         end
-        # With h2c on, the probe already armed the first request's header deadline.
-        return _serve_h1_conn!(server, tracked, reader_source, server.allow_h2c)
+        # The event loop or the h2c probe may already have armed the header deadline.
+        return _serve_h1_conn!(server, tracked, reader_source, prefix !== nothing || server.allow_h2c)
     catch err
         action = _classify_server_conn_error(err::Exception)
         if action == _SERVER_CONN_ERR_TIMEOUT
@@ -1306,12 +1346,74 @@ function _serve_conn!(server::Server, tracked::_ServerConn, conn::Union{TCP.Conn
     end
 end
 
-function _serve_h1_conn!(server::Server, tracked::_ServerConn, reader_source, header_deadline_armed::Bool=false)::Nothing
+# The handler has already run. Both server paths use the same framing,
+# error handling and single-use response body cleanup.
+function _write_handler_response!(server::Server, tracked::_ServerConn, request::Request,
+    handler_request::Request, response, write_buffer::Vector{UInt8})::Bool
+    if !(response isa Response)
+        @error "server handler must return HTTP.Response, got $(typeof(response))"
+        _try_write_server_error!(tracked.conn, request, 500)
+        return false
+    end
+    # A handler may return one response for many requests at once: never store request state on it.
+    response_obj = response::Response
+    # Build the head before writing anything, so that a response
+    # that cannot be sent, such as one whose streaming body was
+    # already sent (#1333) or one with an invalid header, gets 500.
+    peer_http10 = handler_request.proto_minor == UInt8(0)
+    head, use_chunked, trailer_values, allows_body = try
+        _response_head(response_obj, _is_head_request(handler_request), peer_http10)
+    catch err
+        _log_handler_error(err, catch_backtrace(), request, tracked.conn)
+        _close_response_body!(response_obj)
+        _try_write_server_error!(tracked.conn, request, 500)
+        return false
+    end
+    _set_write_deadline!(server, tracked.conn)
+    try
+        _write_response_parts!(tracked.conn, head, response_obj, use_chunked, trailer_values, allows_body, write_buffer)
+    catch err
+        # The head may be out, so close the connection and leave the
+        # body unfinished; reset it when the body is close-delimited.
+        # An error that is not the connection's came from the
+        # response body, such as a failing body callback.
+        _is_conn_write_error(err::Exception) || _log_handler_error(err, catch_backtrace(), request, tracked.conn)
+        allows_body && !use_chunked && response_obj.content_length < 0 && _reset_server_transport!(tracked.conn)
+        return false
+    finally
+        _close_response_body!(response_obj)
+    end
+    _clear_deadlines!(server, tracked.conn)
+    if _request_wants_close(handler_request) || _response_wants_close(response_obj)
+        return false
+    end
+    # A body sent without a length or chunking ends only when the connection closes.
+    allows_body && !use_chunked && response_obj.content_length < 0 && _response_has_body(response_obj) && return false
+    return true
+end
+
+@inline _drain_buffered(server, reader) = server.loop !== nothing && _conn_reader_available(reader) > 0
+
+function _serve_h1_conn!(server::Server, tracked::_ServerConn, reader_source, header_deadline_armed::Bool=false, after_reply::Bool=false)::Nothing
     reader = _ConnReader(reader_source)
     write_buffer = UInt8[]
     try
         while true
-            _server_shutting_down(server) && return nothing
+            if after_reply
+                _set_conn_state!(tracked, _ConnState.IDLE)
+                _set_idle_deadline!(server, tracked.conn)
+                # Start the next header deadline only after request bytes arrive.
+                # Buffered pipeline bytes already belong to the next request.
+                if _conn_reader_available(reader) == 0
+                    try
+                        _fill_conn_reader!(reader) == 0 && return nothing
+                    catch err
+                        _classify_server_conn_error(err::Exception) == _SERVER_CONN_ERR_RETHROW && rethrow(err)
+                        return nothing
+                    end
+                end
+            end
+            _server_shutting_down(server) && !_drain_buffered(server, reader) && return nothing
             header_deadline_armed || _set_read_deadline_for_header!(server, tracked.conn)
             header_deadline_armed = false
             request = try
@@ -1413,65 +1515,16 @@ function _serve_h1_conn!(server::Server, tracked::_ServerConn, reader_source, he
                     return nothing
                 end
                 response = try
-                    _call_handler(server, handler_request)
+                    _call_request_handler(server, handler_request)
                 catch err
                     _log_handler_error(err, catch_backtrace(), request, tracked.conn)
                     _try_write_server_error!(tracked.conn, request, 500)
                     return nothing
                 end
-                if !(response isa Response)
-                    @error "server handler must return HTTP.Response, got $(typeof(response))"
-                    _try_write_server_error!(tracked.conn, request, 500)
-                    return nothing
-                end
-                # A handler may return one response for many requests at once: never store request state on it.
-                response_obj = response::Response
-                # Build the head before writing anything, so that a response
-                # that cannot be sent, such as one whose streaming body was
-                # already sent (#1333) or one with an invalid header, gets 500.
-                peer_http10 = handler_request.proto_minor == UInt8(0)
-                head, use_chunked, trailer_values, allows_body = try
-                    _response_head(response_obj, _is_head_request(handler_request), peer_http10)
-                catch err
-                    _log_handler_error(err, catch_backtrace(), request, tracked.conn)
-                    _close_response_body!(response_obj)
-                    _try_write_server_error!(tracked.conn, request, 500)
-                    return nothing
-                end
-                _set_write_deadline!(server, tracked.conn)
-                try
-                    _write_response_parts!(tracked.conn, head, response_obj, use_chunked, trailer_values, allows_body, write_buffer)
-                catch err
-                    # The head may be out, so close the connection and leave the
-                    # body unfinished; reset it when the body is close-delimited.
-                    # An error that is not the connection's came from the
-                    # response body, such as a failing body callback.
-                    _is_conn_write_error(err::Exception) || _log_handler_error(err, catch_backtrace(), request, tracked.conn)
-                    allows_body && !use_chunked && response_obj.content_length < 0 && _reset_server_transport!(tracked.conn)
-                    return nothing
-                finally
-                    _close_response_body!(response_obj)
-                end
-                _clear_deadlines!(server, tracked.conn)
-                _server_shutting_down(server) && return nothing
-                if _request_wants_close(handler_request) || _response_wants_close(response_obj)
-                    return nothing
-                end
-                # A body sent without a length or chunking ends only when the connection closes.
-                allows_body && !use_chunked && response_obj.content_length < 0 && _response_has_body(response_obj) && return nothing
+                _write_handler_response!(server, tracked, request, handler_request, response, write_buffer) || return nothing
+                _server_shutting_down(server) && !_drain_buffered(server, reader) && return nothing
             end
-            _set_conn_state!(tracked, _ConnState.IDLE)
-            _set_idle_deadline!(server, tracked.conn)
-            # Start the next header deadline only after request bytes arrive.
-            # Buffered pipeline bytes already belong to the next request.
-            if _conn_reader_available(reader) == 0
-                try
-                    _fill_conn_reader!(reader) == 0 && return nothing
-                catch err
-                    _classify_server_conn_error(err::Exception) == _SERVER_CONN_ERR_RETHROW && rethrow(err)
-                    return nothing
-                end
-            end
+            after_reply = true
         end
     finally
         _finalize_server_conn!(server, tracked)
@@ -1539,7 +1592,8 @@ end
 function _start_server_task!(f::F, server::Server)::Server where {F}
     _check_server_startable(server)
     ready = Threads.Event(true)
-    task = @_spawn_interactive begin
+    pool = server.loop === nothing ? :interactive : :default
+    task = Threads.@spawn pool begin
         try
             f(ready)
         catch
@@ -1634,9 +1688,11 @@ Start an HTTP server in the background and return its [`Server`](@ref).
 `handler(stream::Stream)` reads each request from the [`Stream`](@ref) and
 writes the response to it. `listen!` takes the keywords of [`serve!`](@ref)
 except `max_body_bytes`, since a stream handler reads the body itself.
+Stream handlers always use the regular server, even with `event_loop=true`.
 """
 function listen!(
     handler::F, host::AbstractString="127.0.0.1", port_num::Integer=8080;
+    event_loop::Bool=false,
     read_timeout_ns::Integer=Int64(0),
     read_header_timeout_ns::Integer=Int64(0),
     write_timeout_ns::Integer=Int64(0),
@@ -1656,6 +1712,7 @@ function listen!(
     reuseaddr::Bool=true,
     backlog::Integer=128,
 ) where {F}
+    event_loop && _check_event_loop()
     effective_read_timeout_ns, effective_read_header_timeout_ns, effective_write_timeout_ns, effective_idle_timeout_ns =
         _resolve_server_timeouts(read_timeout_ns, read_timeout, read_header_timeout_ns, read_header_timeout, write_timeout_ns, write_timeout, idle_timeout_ns, idle_timeout, readtimeout)
     _warn_server_verbose_compat(verbose)
@@ -1681,6 +1738,7 @@ end
 
 function listen!(
     handler::F, port_num::Integer;
+    event_loop::Bool=false,
     read_timeout_ns::Integer=Int64(0),
     read_header_timeout_ns::Integer=Int64(0),
     write_timeout_ns::Integer=Int64(0),
@@ -1704,6 +1762,7 @@ function listen!(
         handler,
         "127.0.0.1",
         port_num;
+        event_loop=event_loop,
         read_timeout_ns=read_timeout_ns,
         read_header_timeout_ns=read_header_timeout_ns,
         write_timeout_ns=write_timeout_ns,
@@ -1727,6 +1786,7 @@ end
 
 function listen!(
     handler::F, listener::Union{TCP.Listener,TLS.Listener};
+    event_loop::Bool=false,
     read_timeout_ns::Integer=Int64(0),
     read_header_timeout_ns::Integer=Int64(0),
     write_timeout_ns::Integer=Int64(0),
@@ -1746,6 +1806,7 @@ function listen!(
     reuseaddr::Bool=true,
     backlog::Integer=128,
     ) where {F}
+    event_loop && _check_event_loop(listener)
     effective_read_timeout_ns, effective_read_header_timeout_ns, effective_write_timeout_ns, effective_idle_timeout_ns =
         _resolve_server_timeouts(read_timeout_ns, read_timeout, read_header_timeout_ns, read_header_timeout, write_timeout_ns, write_timeout, idle_timeout_ns, idle_timeout, readtimeout)
     _warn_server_verbose_compat(verbose)
@@ -1807,6 +1868,13 @@ Julia's `:interactive` thread pool; see [`Server`](@ref).
 
 # Keywords
 
+- Set `event_loop=true` (experimental, off by default) to poll plain TCP
+  connections on Linux x86-64 or ARM64. Each worker in Julia's default pool
+  gets a loop. One task can handle many requests, but each handler call gets
+  fresh task-local storage. Another task can take over polling when a handler
+  waits or keeps a worker busy. Split or pipelined requests, upgrades, HTTP/2
+  and streaming responses transfer the connection to the regular server.
+  TLS listeners and unsupported platforms raise `ArgumentError` at startup.
 - `read_header_timeout`, `read_timeout`, `write_timeout`, `idle_timeout`:
   timeouts in seconds, all off by default. Each also has a nanosecond form
   ending in `_ns`, such as `read_timeout_ns`. `read_header_timeout` limits
@@ -1838,6 +1906,7 @@ Julia's `:interactive` thread pool; see [`Server`](@ref).
 function serve!(
     handler::F,
     listener::Union{TCP.Listener,TLS.Listener};
+    event_loop::Bool=false,
     read_timeout_ns::Integer=Int64(0),
     read_header_timeout_ns::Integer=Int64(0),
     write_timeout_ns::Integer=Int64(0),
@@ -1858,6 +1927,7 @@ function serve!(
     reuseaddr::Bool=true,
     backlog::Integer=128,
 ) where {F}
+    event_loop && _check_event_loop(listener)
     effective_read_timeout_ns, effective_read_header_timeout_ns, effective_write_timeout_ns, effective_idle_timeout_ns =
         _resolve_server_timeouts(read_timeout_ns, read_timeout, read_header_timeout_ns, read_header_timeout, write_timeout_ns, write_timeout, idle_timeout_ns, idle_timeout, readtimeout)
     _warn_server_verbose_compat(verbose)
@@ -1884,6 +1954,7 @@ function serve!(
         reuseaddr=reuseaddr,
         backlog=backlog,
     )
+    event_loop && return _start_event_loops!(server, listener::TCP.Listener)
     return _start_server_task!(server) do ready
         _serve_listener!(server, listener, ready)
     end
@@ -1893,6 +1964,7 @@ function serve!(
     handler::F,
     host::AbstractString="127.0.0.1",
     port_num::Integer=8080;
+    event_loop::Bool=false,
     read_timeout_ns::Integer=Int64(0),
     read_header_timeout_ns::Integer=Int64(0),
     write_timeout_ns::Integer=Int64(0),
@@ -1913,12 +1985,14 @@ function serve!(
     reuseaddr::Bool=true,
     backlog::Integer=128,
 ) where {F}
+    event_loop && _check_event_loop()
     bind_address = HostResolvers.join_host_port(host, listenany ? 0 : Int(port_num))
     listener = _listen_tcp("tcp", bind_address, backlog, reuseaddr)
     try
         return serve!(
             handler,
             listener;
+            event_loop=event_loop,
             read_timeout_ns=read_timeout_ns,
             read_header_timeout_ns=read_header_timeout_ns,
             write_timeout_ns=write_timeout_ns,
@@ -1949,6 +2023,7 @@ end
 function serve!(
     handler::F,
     port_num::Integer;
+    event_loop::Bool=false,
     read_timeout_ns::Integer=Int64(0),
     read_header_timeout_ns::Integer=Int64(0),
     write_timeout_ns::Integer=Int64(0),
@@ -1973,6 +2048,7 @@ function serve!(
         handler,
         "127.0.0.1",
         port_num;
+        event_loop=event_loop,
         read_timeout_ns=read_timeout_ns,
         read_header_timeout_ns=read_header_timeout_ns,
         write_timeout_ns=write_timeout_ns,
@@ -2003,6 +2079,7 @@ Like [`serve!`](@ref), but block until the server is closed.
 function serve(
     handler::F,
     args...;
+    event_loop::Bool=false,
     read_timeout_ns::Integer=Int64(0),
     read_header_timeout_ns::Integer=Int64(0),
     write_timeout_ns::Integer=Int64(0),
@@ -2026,6 +2103,7 @@ function serve(
     server = serve!(
         handler,
         args...;
+        event_loop=event_loop,
         read_timeout_ns=read_timeout_ns,
         read_header_timeout_ns=read_header_timeout_ns,
         write_timeout_ns=write_timeout_ns,
