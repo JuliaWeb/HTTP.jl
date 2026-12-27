@@ -115,7 +115,7 @@ end
 
 # Permanent transfer to Reseau. Remove the fd from the loop before registering
 # it with the shared poller. Publish it to close/forceclose before scheduling.
-function adopt!(loop, c)
+function adopt!(loop, c, state=HTTP._ConnState.ACTIVE)
     watch(loop.epoll, c.fd, false)
     delete!(loop.connections, c.fd)
     parent = loop.listener.fd
@@ -124,17 +124,17 @@ function adopt!(loop, c)
         IOPoll.register!(child.pfd)
         TCP._set_local_addr!(child)
         TCP._set_remote_addr!(child)
-        tracked = HTTP._ServerConn(TCP.Conn(child), ReentrantLock(), nothing, HTTP._ConnState.ACTIVE, floor(Int64, time()))
+        tracked = HTTP._ServerConn(TCP.Conn(child), ReentrantLock(), nothing, state, floor(Int64, time()))
         HTTP._track_conn!(loop.server, tracked)
         c.tracked = tracked
     catch
-        close(child)
+        HTTP.@try_ignore close(child)
     end
     return nothing
 end
 
-function promote!(loop, c, task::Task, mine::Bool=true)
-    mine && adopt!(loop, c)
+function promote!(loop, c, task::Task, mine::Bool=true; state=HTTP._ConnState.ACTIVE)
+    mine && adopt!(loop, c, state)
     task.sticky = false
     schedule(task)
     return mine
@@ -165,7 +165,9 @@ function fallback!(loop, c, prefix)
             end
         end
     end
-    promote!(loop, c, task)
+    # Only the regular reader knows when the first head is complete. Until
+    # then graceful shutdown must be able to retire a stalled connection.
+    promote!(loop, c, task; state=HTTP._ConnState.NEW)
 end
 
 # A task packages the concrete response type for the regular writer. It runs
@@ -415,7 +417,8 @@ function accept_ready!(loop)
         # All loops share the Reseau listener. Its reference protects accept
         # against concurrent close and descriptor reuse. Bound each batch.
         IOPoll._with_fd_ref(loop.listener.fd.pfd) do listening
-            for _ in 1:(loop.draining ? server.backlog + 1 : 16)
+            for _ in 1:16
+                (@atomic :acquire loop.control.stop) == 0 || break
                 fd, _, err = SocketOps.try_accept_socket(listening)
                 if fd < 0
                     err == Base.Libc.EAGAIN && break
@@ -446,14 +449,11 @@ end
 
 # Sweep only when the earliest deadline passes. Moving a deadline later
 # doesn't require a timer operation. Reseau times the wait on the doorbell.
-function sweep!(loop, first_drain, cutoff)
+function sweep!(loop, cutoff)
     now = Int64(time_ns())
     loop.alarm = cutoff
     for c in values(loop.connections)
-        if first_drain
-            # Allow one last read of data already on the way to an idle socket.
-            c.deadline = min(c.deadline, now + 100_000_000)
-        elseif now >= c.deadline
+        if now >= c.deadline
             if c.first && !loop.draining
                 promote!(loop, c, error_task(loop.server, c))
             else
@@ -492,11 +492,13 @@ function poll!(loop, me)
     batches = 0
     while true
         while loop.next < loop.ready
+            stop = @atomic :acquire loop.control.stop
+            stop != 0 && Int64(time_ns()) >= stop && return true
             loop.next += 1
             fd = IOPoll._epoll_event_data(loop.events[loop.next]) % Cint
             if fd == loop.wakeup
                 signal(fd, false)
-            elseif fd == loop.listening && !loop.draining
+            elseif fd == loop.listening && stop == 0
                 accept_ready!(loop)
             else
                 c = get(loop.connections, fd, nothing)
@@ -518,20 +520,21 @@ function poll!(loop, me)
         cutoff = stop == 0 ? NEVER : stop
         now = Int64(time_ns())
         now >= cutoff && return true
-        first_drain = !loop.draining && stop != 0
-        if first_drain
+        if !loop.draining && stop != 0
             loop.draining = true
-            accept_ready!(loop)
             HTTP._close_listener!(loop.server)
         end
         loop.alarm = min(loop.alarm, cutoff)
-        (first_drain || now >= loop.alarm) && sweep!(loop, first_drain, cutoff)
+        now >= loop.alarm && sweep!(loop, cutoff)
         loop.draining && isempty(loop.connections) && return true
         events = loop.events
         n = @ccall epoll_wait(loop.epoll::Cint, events::Ptr{EpollEvent}, length(events)::Cint, 0::Cint)::Cint
         n < 0 && Base.Libc.errno() == Base.Libc.EINTR && continue
         loop.ready = check(n, "epoll_wait")
         loop.next = 0
+        # Finish work already readable at shutdown. Do not wait for new
+        # requests or turn the shutdown grace period into a header deadline.
+        n == 0 && loop.draining && return true
         n == 0 && park!(loop)
     end
 end

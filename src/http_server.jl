@@ -848,17 +848,26 @@ connection, including those with requests in progress.
 """
 function forceclose(server::Server)::Nothing
     _begin_shutdown!(server)
-    if !_uses_event_loop(server)
-        _close_listener!(server)
-    else
+    if _uses_event_loop(server)
         _stop_loops!(server, Int64(time_ns()))
-        # Wait for the last possible promotion before snapshotting active_conns.
+        try
+            # Wait for the last possible handoff before taking the snapshot.
+            wait(server)
+        finally
+            # A handler can outlive its socket. A concurrent graceful close
+            # should not wait for that handler after forceclose returns.
+            for tracked in _server_conns(server)
+                _close_server_conn!(tracked)
+                _untrack_conn!(server, tracked)
+            end
+        end
+    else
+        _close_listener!(server)
+        for tracked in _server_conns(server)
+            _close_server_conn!(tracked)
+        end
         wait(server)
     end
-    for tracked in _server_conns(server)
-        _close_server_conn!(tracked)
-    end
-    wait(server)
     _set_server_state!(server, _ServerState.CLOSED)
     return nothing
 end
@@ -1866,8 +1875,8 @@ Start an HTTP server in the background and return its [`Server`](@ref).
 `handler(req::Request)` returns the [`Response`](@ref) for each request; a
 handler that throws sends `500 Internal Server Error`. Port `0` picks a free
 port. `listener` is a listener from `Reseau.TCP.listen` or
-`Reseau.TLS.listen`; pass a TLS listener to serve HTTPS. Server tasks run on
-Julia's `:interactive` thread pool; see [`Server`](@ref).
+`Reseau.TLS.listen`; pass a TLS listener to serve HTTPS. By default, server
+tasks run on Julia's `:interactive` thread pool. See [`Server`](@ref).
 
 # Keywords
 

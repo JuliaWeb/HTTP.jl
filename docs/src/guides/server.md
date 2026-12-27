@@ -120,7 +120,7 @@ a response body this way when it is not already in memory, such as a
 
 ## Interactive Thread Pool
 
-HTTP.jl runs its server tasks, including your handlers, on Julia's
+By default HTTP.jl runs its server tasks, including your handlers, on Julia's
 `:interactive` thread pool. That keeps the server answering requests, health
 checks included, while compute-heavy tasks keep the `:default` pool busy.
 
@@ -141,6 +141,26 @@ thread. Run them on the default pool and wait for the result:
 ```julia
 result = fetch(Threads.@spawn :default expensive_work())
 ```
+
+## Experimental HTTP/1 event loop
+
+On Linux x86-64 and ARM64, `HTTP.serve!` and `HTTP.serve` can use an event
+loop for small HTTP/1 requests over plain TCP. It is off by default.
+
+```julia
+server = HTTP.serve!(req -> HTTP.Response(200, "ok"), 8080; event_loop=true)
+```
+
+Each loop runs on Julia's `:default` pool and handles many connections. A
+handler gets fresh task-local storage on every call. If it waits, another
+task can take over polling. For handlers that compute without yielding,
+leave at least one other default thread free to run the server.
+
+The regular server takes over split or pipelined requests, HTTP/2 connections
+and streamed responses. A handoff keeps the bytes already read and the handler
+runs only once. Use `HTTP.listen!` for stream handlers. Passing
+`event_loop=true` with a TLS listener or on an unsupported platform throws
+`ArgumentError` at startup.
 
 ## Server Lifecycle
 

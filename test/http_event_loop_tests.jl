@@ -58,6 +58,16 @@ function handler(req)
 end
 
 @testset "Experimental event loop" begin
+    @testset "explicitly disabled uses the regular server" begin
+        s = HTTP.serve!(handler, 0; event_loop=false)
+        try
+            @test !HTTP._uses_event_loop(s)
+            @test exchange(s, GET * FINAL) == OK
+        finally
+            close(s)
+        end
+    end
+
     @testset "scan_request and small reply guards" begin
         # Empty Expect/Upgrade headers must not bypass regular-server handling.
         for raw in (
@@ -340,7 +350,63 @@ end
             end
         end
 
+        if Threads.nthreads(:default) > 1
+            @testset "polling continues during a non-yielding handler" begin
+                entered = Base.Event()
+                release = Threads.Atomic{Bool}(false)
+                s = HTTP.serve!(0; event_loop=true) do req
+                    if req.target == "/spin"
+                        notify(entered)
+                        while !release[]
+                            GC.safepoint()
+                        end
+                    end
+                    HTTP.Response(200, "ok")
+                end
+                c = connect(s)
+                try
+                    # The main task may be pinned to the busy worker. Let a
+                    # movable task check the handoff and release the handler.
+                    other = Threads.@spawn begin
+                        wait(entered)
+                        try
+                            while isempty(HTTP._server_conns(s))
+                                yield()
+                            end
+                            exchange(s, GET * FINAL)
+                        finally
+                            release[] = true
+                        end
+                    end
+                    write(c, "GET /spin HTTP/1.1\r\nHost: x\r\n" * FINAL)
+                    @test fetch(other) == OK
+                    @test String(read(c)) == OK
+                finally
+                    release[] = true
+                    close(c)
+                    HTTP.forceclose(s)
+                end
+            end
+        end
+
         @testset "takeover and shutdown" begin
+            # The connection is still waiting for its first complete head.
+            # Graceful shutdown retires NEW connections even without a read timeout.
+            withserver(handler) do s
+                c = connect(s)
+                try
+                    write(c, "GET / HT")
+                    while isempty(HTTP._server_conns(s))
+                        yield()
+                    end
+                    @test HTTP._conn_state(only(HTTP._server_conns(s))) == HTTP._ConnState.NEW
+                    close(s)
+                    @test isempty(HTTP._server_conns(s))
+                finally
+                    close(c)
+                end
+            end
+
             for _ in 1:8
                 s = HTTP.serve!(handler, TCP.listen(TCP.loopback_addr(0)); event_loop=true)
                 @test exchange(s, GET * FINAL) == OK
@@ -356,10 +422,6 @@ end
                 if req.target == "/wait"
                     put!(entered, nothing)
                     wait(release)
-                elseif req.target == "/spin"
-                    for _ in 1:5_000_000
-                        GC.safepoint()
-                    end
                 end
                 HTTP.Response(200, "ok")
             end
@@ -370,7 +432,6 @@ end
                 end
                 foreach(_ -> take!(entered), clients)
                 @test exchange(s, GET * FINAL) == OK
-                @test exchange(s, "GET /spin HTTP/1.1\r\nHost: x\r\n" * FINAL) == OK
                 closing = Threads.@spawn close(s)
                 while isopen(s)
                     yield()
@@ -397,8 +458,14 @@ end
                 try
                     write(c, GET * "\r\n")
                     take!(entered)
+                    graceful = Threads.@spawn close(s)
+                    while isopen(s)
+                        yield()
+                    end
                     stop(s)
                     @test isempty(read(c))
+                    @test isempty(HTTP._server_conns(s))
+                    wait(graceful)
                     notify(gate)
                     wait(done)
                 finally
