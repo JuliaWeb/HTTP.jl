@@ -36,6 +36,10 @@ Base.write(io::ResponseWriteProbe, b::UInt8) = unsafe_write(io, Ref(b), UInt(1))
     HTTP.write_response!(io, HTTP.Response(200, view(UInt8[1,2,3,4], 2:3)))
     @test take!(io.bytes)[end-1:end] == UInt8[2,3]
     @test io.writes == 1
+    io = ResponseWriteProbe()
+    HTTP.write_response!(io, HTTP.Response(200, SubString("hello", 2, 4)))
+    @test String(take!(io.bytes)) == "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nell"
+    @test io.writes == 1
     for status in (200, 204, 304)
         io = ResponseWriteProbe()
         HTTP.write_response!(io, HTTP.Response(status, "body"), HTTP.Request("HEAD", "/"))
@@ -95,6 +99,16 @@ end
     @test buffer == saved_buffer
     @test pointer(buffer) == saved_pointer
     response = HTTP.Response(200, "body")
+    head, chunked, trailers, allows_body = HTTP._response_head(response, false, false, buffer)
+    @test head === buffer
+    @test pointer(buffer) == saved_pointer
+    io = ResponseWriteProbe()
+    HTTP._write_response_parts!(io, head, response, chunked, trailers, allows_body, buffer)
+    @test String(take!(io.bytes)) == "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"
+    @test io.writes == 1
+    large_head, _, _, _ = HTTP._response_head(large, false, false, buffer)
+    @test large_head !== buffer
+    @test pointer(buffer) == saved_pointer
     head, chunked, trailers, allows_body = HTTP._response_head(response, false)
     @test_throws HTTP.ProtocolError HTTP._write_response_parts!(
         ResponseWriteProbe(short=true), head, response, chunked, trailers, allows_body, buffer,
