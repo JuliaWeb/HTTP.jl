@@ -203,10 +203,17 @@ function response_task(server, c, request, response)
     end
 end
 
-function error_task(server, c, request, err, bt)
+# A handler can throw any Julia value. Give the task a fixed capture type
+# so juliac can resolve its constructor without knowing the exception type.
+struct HandlerFailure{B}
+    exception::Any
+    backtrace::B
+end
+
+function error_task(server, c, request=nothing, failure=nothing)
     return @task resume!(server, c) do tracked
         tracked === nothing && return false
-        request === nothing || HTTP._log_handler_error(err, bt, request, tracked.conn)
+        failure === nothing || HTTP._log_handler_error(failure.exception, failure.backtrace, request, tracked.conn)
         HTTP._try_write_server_error!(tracked.conn, request, request === nothing ? 408 : 500)
         return false
     end
@@ -271,7 +278,7 @@ function serve!(loop, me, c)::Bool
         header_limit = server.read_header_timeout_ns > 0 ? server.read_header_timeout_ns : server.read_timeout_ns
         deadline!(loop, c, header_limit)
         if c.deadline != NEVER && Int64(time_ns()) >= c.deadline
-            promote!(loop, c, error_task(server, c, nothing, nothing, nothing))
+            promote!(loop, c, error_task(server, c))
             return true
         end
     end
@@ -284,9 +291,7 @@ function serve!(loop, me, c)::Bool
     return handle!(loop, me, c, request)
 end
 
-# Specialize on the body before entering the handler. Otherwise a catch
-# block can pass both a union of request types and an unknown exception to
-# error_task, which juliac cannot resolve statically.
+# Specialize on the body before creating tasks that capture the request.
 function handle!(loop, me, c, request::HTTP.Request{B})::Bool where {B}
     server = loop.server
     standby = @atomic :acquire loop.standby
@@ -297,7 +302,7 @@ function handle!(loop, me, c, request::HTTP.Request{B})::Bool where {B}
     response = try
         HTTP._call_request_handler(server, request)
     catch err
-        task = error_task(server, c, request, err, catch_backtrace())
+        task = error_task(server, c, request, HandlerFailure(err, catch_backtrace()))
         return promote!(loop, c, task, retain!(loop, me, number))
     end
     mine = retain!(loop, me, number)
@@ -306,7 +311,8 @@ function handle!(loop, me, c, request::HTTP.Request{B})::Bool where {B}
         small = try
             HTTP._append_small_reply!(me.output, response)
         catch err
-            return promote!(loop, c, error_task(server, c, request, err, catch_backtrace()))
+            task = error_task(server, c, request, HandlerFailure(err, catch_backtrace()))
+            return promote!(loop, c, task)
         end
         if small
             send!(loop, c, me.output, HTTP._request_wants_close(request))
@@ -452,7 +458,7 @@ function sweep!(loop, first_drain, cutoff)
             c.deadline = min(c.deadline, now + 100_000_000)
         elseif now >= c.deadline
             if c.first && !loop.draining
-                promote!(loop, c, error_task(loop.server, c, nothing, nothing, nothing))
+                promote!(loop, c, error_task(loop.server, c))
             else
                 drop!(loop, c)
             end
