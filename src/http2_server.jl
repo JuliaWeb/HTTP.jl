@@ -775,13 +775,18 @@ function _h2_preface_prefix_matches(prefix::Vector{UInt8})::Bool
     return true
 end
 
-function _probe_h2_preface!(server::Server, conn::TCP.Conn)::Tuple{Bool,_ServerPrefaceConn{TCP.Conn}}
-    # With h2c off, read nothing: the h1 path arms its own header deadline.
-    server.allow_h2c || return false, _ServerPrefaceConn(UInt8[], conn)
+function _probe_h2_preface!(server::Server, conn::TCP.Conn, buffered::Union{Nothing,Vector{UInt8}}=nothing)::Tuple{Bool,_ServerPrefaceConn{TCP.Conn}}
+    prefix = buffered === nothing ? UInt8[] : buffered
+    # With h2c off, replay any bytes already consumed into the HTTP/1 reader.
+    server.allow_h2c || return false, _ServerPrefaceConn(prefix, conn)
     # Cleartext HTTP/2 has no ALPN, so we sniff enough of the connection preface
     # to choose h2 and replay the same bytes into the h1 parser otherwise.
-    _set_read_deadline_for_header!(server, conn)
-    prefix = UInt8[]
+    buffered === nothing && _set_read_deadline_for_header!(server, conn)
+    # A read by the event loop can include frames after the preface.
+    for i in 1:min(length(prefix), length(_H2_PREFACE))
+        prefix[i] == _H2_PREFACE[i] || return false, _ServerPrefaceConn(prefix, conn)
+    end
+    length(prefix) >= length(_H2_PREFACE) && return true, _ServerPrefaceConn(prefix, conn)
     chunk = Vector{UInt8}(undef, 1)
     while length(prefix) < length(_H2_PREFACE)
         n = readbytes!(conn, chunk, 1)
@@ -1810,9 +1815,21 @@ function _request_h2_conn_shutdown!(
 )::Nothing
     @atomic :release control.shutdown_requested = true
     (@atomic :acquire control.goaway_sent) && return nothing
-    last_stream_id = @atomic :acquire control.graceful_last_stream_id
-    _try_write_h2_goaway!(conn, write_lock, last_stream_id, UInt32(0), write_deadline_ns)
-    @atomic :release control.goaway_sent = true
+    # Waiting for a busy writer has no socket deadline. The shutdown loop
+    # retries GOAWAY while active streams drain, up to the caller's deadline.
+    if write_deadline_ns > 0
+        trylock(write_lock) || return nothing
+    else
+        lock(write_lock)
+    end
+    try
+        (@atomic :acquire control.goaway_sent) && return nothing
+        last_stream_id = @atomic :acquire control.graceful_last_stream_id
+        _try_write_h2_goaway!(conn, write_lock, last_stream_id, UInt32(0), write_deadline_ns)
+        @atomic :release control.goaway_sent = true
+    finally
+        unlock(write_lock)
+    end
     return nothing
 end
 

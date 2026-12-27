@@ -7,12 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `HTTP.Handlers.compression_middleware` compresses responses such as JSON and
+  HTML for clients that accept gzip. It also compresses streamed bodies,
+  including files served by `HTTP.fileserver`, and adjusts cache headers and
+  body lengths. ([#654])
+- `HTTP.serve!` and `HTTP.serve` accept an experimental `event_loop = true`
+  keyword (off by default) for plain TCP servers on Linux x86-64 and ARM64.
+  One task per default worker thread polls sockets and handles small HTTP/1
+  requests directly, handing off waiting, streaming, split, pipelined, upgrade,
+  and HTTP/2 connections to the regular server. ([#1604])
+
 ### Changed
-- A request body of at most 64 KiB that arrives over HTTP/1 with a
-  `Content-Length` is read straight into the buffer `serve!` hands its
-  handler, instead of through a 16 KiB scratch buffer and a copy. Each such
-  body allocates 16,448 bytes less: a 54-byte body allocates 144 bytes instead
-  of 16,592. Larger, chunked and HTTP/2 bodies are unchanged. ([#1596])
+- For HTTP/1 requests with a fixed body length of up to 64 KiB, `serve!` reads
+  the body into its final buffer, saving a copy and up to 16 KiB of temporary
+  storage per request. ([#1596])
+- Servers use less CPU and memory per HTTP/1 request. A complete, ordinary
+  request head is read in one pass, small responses are built in one buffer, and
+  a request makes its cancellation storage only when something uses it.
+  ([#1603])
 
 ### Fixed
 - A response without `Content-Length` or chunking, such as one to an HTTP/1.0
@@ -1688,6 +1701,7 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#640]: https://github.com/JuliaWeb/HTTP.jl/issues/640
 [#647]: https://github.com/JuliaWeb/HTTP.jl/issues/647
 [#648]: https://github.com/JuliaWeb/HTTP.jl/issues/648
+[#654]: https://github.com/JuliaWeb/HTTP.jl/issues/654
 [#666]: https://github.com/JuliaWeb/HTTP.jl/issues/666
 [#674]: https://github.com/JuliaWeb/HTTP.jl/issues/674
 [#675]: https://github.com/JuliaWeb/HTTP.jl/issues/675
@@ -1986,4 +2000,6 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1591]: https://github.com/JuliaWeb/HTTP.jl/issues/1591
 [#1593]: https://github.com/JuliaWeb/HTTP.jl/issues/1593
 [#1592]: https://github.com/JuliaWeb/HTTP.jl/issues/1592
+[#1603]: https://github.com/JuliaWeb/HTTP.jl/issues/1603
+[#1604]: https://github.com/JuliaWeb/HTTP.jl/issues/1604
 [#1596]: https://github.com/JuliaWeb/HTTP.jl/issues/1596

@@ -1839,13 +1839,20 @@ end
     data = rand(UInt8, n)
     buffer_body(io, declared) = HT._buffer_server_request(
         HT.Request("POST", "/"; body = HT.FixedLengthBody(io, declared), content_length = declared), 64n)
-    small = data[1:64]
-    @test buffer_body(IOBuffer(small), 64).body.data == small
-    # A small fixed-length request needs no 16 KiB scratch buffer.
-    @test minimum(@allocated(buffer_body(IOBuffer(small), 64)) for _ in 1:3) < 16 * 1024
-    @test_throws HT.ParseError buffer_body(IOBuffer(small), 65)
-    # The reader applies the size limit itself, whatever its caller checked.
-    @test_throws HT.ProtocolError HT._read_all_server_request_body(HT.FixedLengthBody(IOBuffer(small), 64), 63, Int64(64))
+    io = IOBuffer(data)
+    @test buffer_body(io, 0).body isa HT.EmptyBody
+    @test position(io) == 0
+    small = data[1:16*1024]
+    @test buffer_body(IOBuffer(small), length(small)).body.data == small
+    # Allow room for the request and one 16 KiB body, but not a second copy.
+    @test minimum(@allocated(buffer_body(IOBuffer(small), length(small))) for _ in 1:3) < 24 * 1024
+    @test_throws HT.ParseError buffer_body(IOBuffer(small), length(small) + 1)
+    body = HT.FixedLengthBody(IOBuffer(small), 64)
+    @test_throws HT.ProtocolError HT._read_all_server_request_body(body, 63, Int64(64))
+    # A partially consumed body returns only the remaining bytes.
+    body = HT.FixedLengthBody(IOBuffer(small), 64)
+    @test HT.body_read!(body, Vector{UInt8}(undef, 1)) == 1
+    @test HT._read_all_server_request_body(body, 64, Int64(64)) == small[2:64]
     for len in (64 * 1024, 64 * 1024 + 1)
         io = IOBuffer(data)
         @test buffer_body(io, len).body.data == data[1:len]
@@ -2818,5 +2825,56 @@ end
             close(server)
         end
         @test count(record -> record.message == "server handler error", logger.logs) == 1
+    end
+end
+
+@testset "HTTP server graceful close deadline" begin
+    server = HT.serve!(req -> HT.Response(200, "ok"), "127.0.0.1", 0; listenany = true)
+    try
+        for bad in (-0.1, NaN, Inf, -Inf)
+            @test_throws ArgumentError close(server; timeout = bad)
+            @test isopen(server)
+        end
+    finally
+        close(server; timeout = floatmax(Float64))
+    end
+
+    for timeout in (nothing, 30.0, 0.01, 0.0)
+        started, release = Base.Event(), Base.Event()
+        server = HT.serve!("127.0.0.1", 0; listenany = true) do req
+            notify(started)
+            wait(release)
+            return HT.Response(200, "drained")
+        end
+        address = HT.server_addr(server)
+        client = @async try
+            HT.get("http://$(address)/"; retry = false)
+        catch err
+            err
+        end
+        try
+            wait(started)
+            closing = @async close(server; timeout)
+            if timeout === nothing || timeout == 30.0
+                while HT._server_state(server) == HT._ServerState.RUNNING
+                    yield()
+                end
+                @test !istaskdone(closing)
+                notify(release)
+                response = fetch(client)
+                @test response.status == 200
+                @test String(response.body) == "drained"
+            else
+                # The peer must observe a closed socket before the handler returns.
+                @test fetch(client) isa Exception
+            end
+            wait(closing)
+            @test HT._server_state(server) == HT._ServerState.CLOSED
+            @test close(server; timeout = 0) === nothing
+        finally
+            notify(release)
+            HT.forceclose(server)
+            wait(client)
+        end
     end
 end
