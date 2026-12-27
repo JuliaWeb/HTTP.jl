@@ -19,6 +19,7 @@ import ..TLS
 import ..IOPoll
 import ..Conn as TransportConn
 import ..BytesBody
+import ..AbstractBody
 import ..EmptyBody
 import ..ParseError
 import ..ProtocolError
@@ -28,12 +29,18 @@ import ..CookieJar
 import ..COOKIEJAR
 import ..Cookies
 import .._ConnReader
+import .._ascii_equal_fold
+import .._ascii_lowercase_string
+import .._strip_ows
 import .._blocking_readbytes!
 import .._USE_TRANSPORT_PROXY
 import .._close_conn!
 import .._client_for_request
 import .._conn_reader_available
 import .._conn_stream
+import .._call_handler
+import .._close_deadline_watch!
+import .._DeadlineWatch
 import .._copy_request
 import .._copy_request_for_send
 import .._cookie_header
@@ -48,7 +55,8 @@ import .._proxy_config_for_request
 import .._proxy_plan
 import .._ProxyPlanMode
 import .._ProxyTarget
-import .._read_incoming_response
+import .._public_response_from_parts
+import .._read_response_common
 import .._redirect_policy
 import .._redirect_referer
 import .._request_deadline_ns
@@ -67,7 +75,6 @@ import .._resolve_redirect_target
 import .._should_copy_sensitive_headers_on_redirect
 import .._store_set_cookies!
 import .._strip_sensitive_redirect_headers!
-import .._streaming_response
 import .._apply_conn_deadline!
 import .._clear_conn_deadline!
 import .._new_conn!
@@ -85,6 +92,7 @@ import ..body_close!
 import ..read_request
 import ..write_response!
 import ..write_request!
+import .._write_request_head!
 import .._wrap_client_transport_error
 import .._is_peer_close_error
 import .._is_transport_timeout
@@ -92,6 +100,7 @@ import ..Stream
 import .._clear_deadlines!
 import .._resolve_server_timeout_ns
 import .._wait_after_accept_error
+import .._wait_until!
 import ..@_spawn_interactive
 
 include("http_websocket_pmce.jl")
@@ -161,6 +170,9 @@ mutable struct WebSocket{S,C}
     readtask::Union{Nothing,Task}
     readclosed::Bool
     writeclosed::Bool
+    # Notified, under its lock, after `readclosed` is set; `close` waits on it
+    # for the peer's answer to a close frame.
+    readclosed_cond::Threads.Condition
     closelock::ReentrantLock
     sendlock::ReentrantLock
     handshake_request::Union{Nothing,Request}
@@ -205,6 +217,7 @@ function WebSocket(
         nothing,
         false,
         false,
+        Threads.Condition(),
         ReentrantLock(),
         ReentrantLock(),
         nothing,
@@ -222,9 +235,30 @@ end
 
 struct _ClientHandshake
     conn::Union{Nothing,TransportConn}
-    response::Response
+    response::Response{EmptyBody}
     buffered::Vector{UInt8}
     request::Request
+end
+
+# Builds the handshake response for `_read_response_common`. The handshake reads only
+# the status and headers, so whatever body the response framing produced is closed
+# here and replaced with an empty one: the response has one type for every framing.
+function _handshake_response_from_parts(
+    status::Int,
+    reason::String,
+    headers::Headers,
+    trailers::Headers,
+    body::AbstractBody,
+    content_length::Int64,
+    proto_major::UInt8,
+    proto_minor::UInt8,
+    close::Bool,
+    request::Union{Nothing,Request},
+)::Response{EmptyBody}
+    @try_ignore body_close!(body)
+    return _public_response_from_parts(
+        status, reason, headers, trailers, EmptyBody(), content_length, proto_major, proto_minor, close, request,
+    )
 end
 
 isbinary(x) = x isa AbstractVector{UInt8}
@@ -260,10 +294,9 @@ end
 function _response_has_token(hdrs::Headers, name::AbstractString, token::AbstractString)::Bool
     values = headers(hdrs, name)
     isempty(values) && return false
-    lower_token = lowercase(token)
     for value in values
         for part in eachsplit(value, ',')
-            lowercase(strip(part)) == lower_token && return true
+            _ascii_equal_fold(_strip_ows(part), token) && return true
         end
     end
     return false
@@ -274,6 +307,38 @@ function _queue_close!(ws::WebSocket, body::CloseFrameBody)::Nothing
     ws.readclosed = true
     if isopen(ws.readchannel)
         close(ws.readchannel, WebSocketError(body))
+    end
+    _notify_read_closed!(ws)
+    return nothing
+end
+
+# Wakes the `close` calls waiting for the read side to close. Callers set
+# `ws.readclosed` first; notifying under the lock means a `close` that saw it
+# unset is already waiting.
+function _notify_read_closed!(ws::WebSocket)::Nothing
+    @lock ws.readclosed_cond notify(ws.readclosed_cond; all=true)
+    return nothing
+end
+
+# How long `close` waits for the peer to answer its close frame.
+const _WS_CLOSE_WAIT_NS = Int64(5_000_000_000)
+
+# Waits until the read side of `ws` closes, as when the peer's answer to a close
+# frame arrives or the connection ends, or until `deadline_ns` (an absolute
+# `time_ns()` value) passes.
+function _wait_read_closed!(ws::WebSocket, deadline_ns::Int64)::Nothing
+    cond = ws.readclosed_cond
+    watch = nothing
+    lock(cond)
+    try
+        while !ws.readclosed && Int64(time_ns()) < deadline_ns
+            watch === nothing && (watch = _DeadlineWatch())
+            _wait_until!(watch::_DeadlineWatch, cond, deadline_ns)
+        end
+    finally
+        unlock(cond)
+        # Ends the watcher now rather than at the deadline.
+        watch === nothing || _close_deadline_watch!(watch::_DeadlineWatch)
     end
     return nothing
 end
@@ -346,10 +411,10 @@ end
 # loop, so this cannot deadlock with concurrent senders.
 function _process_incoming_data!(
     ws::WebSocket,
-    on_frame::Function,
+    on_frame::F, # `::F`, so the callback this only passes along keeps its type
     data::AbstractVector{UInt8},
     datalen::Int=lastindex(data),
-)::Nothing
+)::Nothing where {F<:Function}
     @lock ws.sendlock begin
         ws_on_incoming_data!(on_frame, ws.codec, data, datalen)
         _flush_ws_output_locked!(ws)
@@ -552,16 +617,19 @@ end
 # start the read task.
 function _finish_client_websocket(
     stream,
-    close_transport!,
+    # `::C`: Julia does not specialize on a function that is only passed along.
+    close_transport!::C,
     request::Request,
     response::Response,
-    negotiated::Union{Nothing,String};
+    negotiated::Union{Nothing,String},
+    # Positional, not a keyword: a keyword call with a `Union`-typed value builds its
+    # `NamedTuple` type at run time, which `juliac --trim` cannot resolve.
+    pmce::Union{Nothing,PMCEContext}=nothing;
     maxframesize::Integer,
     maxfragmentation::Integer,
     read_idle_timeout_ns::Integer=0,
     buffered::Vector{UInt8}=UInt8[],
-    pmce::Union{Nothing,PMCEContext}=nothing,
-)::WebSocket
+) where {C}
     ws = WebSocket(
         stream,
         close_transport!;
@@ -580,6 +648,13 @@ function _finish_client_websocket(
     _start_read_task!(ws)
     return ws
 end
+
+# A pooled connection's stream is a TCP or a TLS connection. Reading it here, inside a
+# method specialized on the subprotocol and compression types, keeps each call's
+# argument unions small enough for inference to split.
+_finish_client_websocket(conn::TransportConn, close_transport!::C, request::Request, response::Response,
+    negotiated::Union{Nothing,String}, pmce::Union{Nothing,PMCEContext}; kw...) where {C} =
+    _finish_client_websocket(_conn_stream(conn), close_transport!, request, response, negotiated, pmce; kw...)
 
 """
     send(ws, message) -> Int
@@ -728,10 +803,21 @@ function Base.iterate(ws::WebSocket, st=nothing)
 end
 
 function close(ws::WebSocket, body::Union{Nothing,CloseFrameBody}=nothing)
+    # 1006 records that the connection closed without a close frame, such as
+    # when the peer hung up or a read timed out (RFC 6455 §7.1.5). It is never
+    # sent, and there is no close to answer: the connection just closes.
+    abnormal = body !== nothing && body.code == 1006
     @lock ws.closelock begin
         if !ws.writeclosed
             ws.writeclosed = true
-            if body !== nothing
+            if body === nothing
+                @try_ignore begin
+                    @lock ws.sendlock begin
+                        ws_close!(ws.codec; status_code=UInt16(1000), reason=UInt8[])
+                        _flush_ws_output_locked!(ws)
+                    end
+                end
+            elseif !abnormal
                 if !_valid_close_status(body.code)
                     body = CloseFrameBody(1002, "invalid close status code")
                 end
@@ -741,23 +827,14 @@ function close(ws::WebSocket, body::Union{Nothing,CloseFrameBody}=nothing)
                         _flush_ws_output_locked!(ws)
                     end
                 end
-            else
-                @try_ignore begin
-                    @lock ws.sendlock begin
-                        ws_close!(ws.codec; status_code=UInt16(1000), reason=UInt8[])
-                        _flush_ws_output_locked!(ws)
-                    end
-                end
             end
         end
     end
     if !ws.readclosed
-        deadline = time() + 5.0
-        while time() < deadline
-            ws.readclosed && break
-            IOPoll.sleep(0.05)
-        end
+        # Give the peer time to answer the close frame, if one was sent.
+        abnormal || _wait_read_closed!(ws, Int64(time_ns()) + _WS_CLOSE_WAIT_NS)
         ws.readclosed = true
+        _notify_read_closed!(ws)
     end
     @try_ignore begin
         ws.close_transport!()
@@ -791,7 +868,7 @@ end
 
 function _parse_websocket_url(url::AbstractString, query=nothing)
     text = String(url)
-    lower = lowercase(text)
+    lower = _ascii_lowercase_string(text)
     if startswith(lower, "ws://")
         return _parse_http_url("http://" * text[6:end], query)
     elseif startswith(lower, "wss://")
@@ -804,7 +881,7 @@ end
 
 function _normalize_websocket_redirect_location(location::AbstractString)::String
     text = String(location)
-    lower = lowercase(text)
+    lower = _ascii_lowercase_string(text)
     if startswith(lower, "ws://")
         return "http://" * text[6:end]
     elseif startswith(lower, "wss://")
@@ -823,7 +900,7 @@ function _validate_websocket_upgrade!(
     accept == expected_accept || throw(WebSocketError(CloseFrameBody(1002, "websocket handshake accept mismatch")))
     subprotocol = header(response.headers, "Sec-WebSocket-Protocol", nothing)
     subprotocol === nothing && return nothing
-    normalized = strip(subprotocol)
+    normalized = _strip_ows(subprotocol)
     isempty(normalized) && return nothing
     if isempty(requested_subprotocols)
         throw(WebSocketError(CloseFrameBody(1002, "unexpected websocket subprotocol in response")))
@@ -862,25 +939,22 @@ function _websocket_roundtrip!(
         seekstart(request_io)
         wire_target = plan.mode == _ProxyPlanMode.HTTP_FORWARD ? _request_url(secure, address, request.target) : nothing
         proxy_auth = plan.mode == _ProxyPlanMode.HTTP_FORWARD && plan.proxy !== nothing ? (plan.proxy::_ProxyTarget).authorization : nothing
-        write_request!(request_io, request; wire_target=wire_target, proxy_authorization=proxy_auth)
+        # The handshake request has no body, so its head is the whole request.
+        _write_request_head!(request_io, request, wire_target, proxy_auth)
         stream = _conn_stream(conn)
         nbytes = request_io.size
         _set_conn_write_deadline!(conn, _request_write_deadline_ns(request))
         wrote = write(stream, request_io.data, nbytes)
         wrote == nbytes || throw(ProtocolError("transport short write"))
         _set_conn_read_deadline!(conn, _request_response_header_deadline_ns(request))
-        response = _read_incoming_response(conn.reader, request)
-        @try_ignore begin
-            body_close!(response.rawbody)
-        end
-        buffered = response.head.status == 101 ? _take_conn_reader_buffer!(conn.reader) : UInt8[]
-        public_response = _streaming_response(response)
-        if response.head.status != 101
+        response = _read_response_common(_handshake_response_from_parts, conn.reader, request)
+        if response.status != 101
             _close_conn!(conn)
-            return _ClientHandshake(nothing, public_response, UInt8[], request)
+            return _ClientHandshake(nothing, response, UInt8[], request)
         end
+        buffered = _take_conn_reader_buffer!(conn.reader)
         _clear_conn_deadline!(conn)
-        return _ClientHandshake(conn, public_response, buffered, request)
+        return _ClientHandshake(conn, response, buffered, request)
     catch
         _close_conn!(conn)
         rethrow()
@@ -993,16 +1067,16 @@ function _open_client_websocket(
                 # Replaying `buffered` can fail on a bad frame from the server.
                 return try
                     _finish_client_websocket(
-                        _conn_stream(conn),
+                        conn::TransportConn,
                         close_transport!,
                         send_request,
                         response,
-                        negotiated;
+                        negotiated,
+                        pmce_ctx;
                         maxframesize=maxframesize,
                         maxfragmentation=maxfragmentation,
                         read_idle_timeout_ns=_request_read_idle_timeout_ns(send_request),
                         buffered=attempt.buffered,
-                        pmce=pmce_ctx,
                     )
                 catch
                     _close_conn!(conn::TransportConn)
@@ -1071,9 +1145,10 @@ connection with status 1000 when `f` returns, and returns the value of `f`.
 - `headers`, `query`, `subprotocols`: the handshake's headers, query
   parameters, and offered subprotocols.
 - `maxframesize = 16 MiB`, `maxfragmentation = 1024`: the largest incoming
-  frame, and the most frames in one message. Messages that have arrived but
-  not been received may hold up to four times `maxframesize` bytes; past that
-  the connection is closed with status 1008.
+  frame and the most frames in one message. The payloads of all fragments in
+  a message must also fit within `maxframesize` bytes (status 1009). Complete
+  messages waiting for `receive` share a separate limit of four times
+  `maxframesize` bytes (status 1008).
 - `compress = false`: offer permessage-deflate compression
   ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692)), used when the server
   accepts it.
@@ -1135,7 +1210,7 @@ function open(
         )
     catch err
         # Raise the HTTP error types `request` raises, such as `ConnectError`.
-        wrapped = _wrap_client_transport_error(err, "websocket handshake")
+        wrapped = err isa Exception ? _wrap_client_transport_error(err::Exception, "websocket handshake") : err
         wrapped === err ? rethrow() : throw(wrapped)
     end
     return ws
@@ -1194,9 +1269,7 @@ function _open_client_websocket_io(
     write_request!(request_buf, request)
     write(io, take!(request_buf))
 
-    incoming = _read_incoming_response(io, request)
-    @try_ignore body_close!(incoming.rawbody)
-    response = _streaming_response(incoming)
+    response = _read_response_common(_handshake_response_from_parts, io, request)
     negotiated = _validate_websocket_upgrade!(response, expected_accept, subprotocols)
 
     # No-op `close_transport!`: the caller retains ownership of `io`.
@@ -1271,6 +1344,7 @@ mutable struct Server{F}
     maxfragmentation::Int
     read_buffer_bytes::Int
     compress::Bool
+    invokelatest::Bool
     # Limits on reading the handshake request and on a session's silence; 0 is none.
     read_header_timeout_ns::Int64
     idle_timeout_ns::Int64
@@ -1296,6 +1370,7 @@ function Server(;
     maxfragmentation::Integer=DEFAULT_MAX_FRAG,
     read_buffer_bytes::Integer=DEFAULT_READ_BUFFER_BYTES,
     compress::Bool=false,
+    invokelatest::Bool=false,
     read_header_timeout_ns::Integer=0,
     idle_timeout_ns::Integer=0,
 ) where {F}
@@ -1315,6 +1390,7 @@ function Server(;
         Int(maxfragmentation),
         Int(read_buffer_bytes),
         compress,
+        invokelatest,
         Int64(read_header_timeout_ns),
         Int64(idle_timeout_ns),
         ReentrantLock(),
@@ -1505,7 +1581,7 @@ function _origin_allowed_default(request::Request, server_secure::Bool=false)::B
     server = _split_host_with_default_port(request_host::String, server_default_port)
     server === nothing && return false
     req_host, req_port = server
-    return lowercase(origin_host) == lowercase(req_host) && origin_port == req_port
+    return _ascii_equal_fold(origin_host, req_host) && origin_port == req_port
 end
 
 function _run_origin_check(checker, request::Request)::Bool
@@ -1540,7 +1616,7 @@ function _upgrade_response(
     _ws_headers_have_token(request.headers, "Connection", "upgrade", false) || return Response(400, BytesBody(Vector{UInt8}("websocket upgrade required")); content_length=26, headers=Headers())
     version = header(request.headers, "Sec-WebSocket-Version", nothing)
     version === nothing && return Response(400, BytesBody(Vector{UInt8}("websocket upgrade required")); content_length=26, headers=Headers())
-    strip(version) == "13" || return Response(400, BytesBody(Vector{UInt8}("websocket upgrade required")); content_length=26, headers=Headers())
+    _strip_ows(version) == "13" || return Response(400, BytesBody(Vector{UInt8}("websocket upgrade required")); content_length=26, headers=Headers())
     raw_key = header(request.headers, "Sec-WebSocket-Key", nothing)
     raw_key === nothing && return Response(400, BytesBody(Vector{UInt8}("missing websocket key")); content_length=21, headers=Headers())
     allowed = check_origin === nothing ? _origin_allowed_default(request, server_secure) : _run_origin_check(check_origin, request)
@@ -1720,7 +1796,7 @@ function _serve_ws_session!(server::Server, conn, request::Request, response::Re
     _start_read_task!(ws, server.read_buffer_bytes)
     _track_session!(server, ws)
     try
-        server.handler(ws)
+        _call_handler(server, ws)
     catch err
         if !isclosed(ws)
             if err isa WebSocketError
@@ -1920,10 +1996,14 @@ address.
 - `compress = false`: accept permessage-deflate compression
   ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692)) from clients that offer
   it.
+- `invokelatest = false`: `true` calls `handler` through `Base.invokelatest`,
+  so it sees methods defined after the server starts, as for `HTTP.serve!`.
+  Without it, a handler edited with Revise keeps running its old code.
 - `maxframesize = 16 MiB`, `maxfragmentation = 1024`: the largest incoming
-  frame, and the most frames in one message. Messages that have arrived but
-  not been received may hold up to four times `maxframesize` bytes; past that
-  the connection is closed with status 1008.
+  frame and the most frames in one message. The payloads of all fragments in
+  a message must also fit within `maxframesize` bytes (status 1009). Complete
+  messages waiting for `receive` share a separate limit of four times
+  `maxframesize` bytes (status 1008).
 - `read_header_timeout`, `read_timeout`, `idle_timeout`: timeouts in seconds,
   all off by default, as for `HTTP.serve!`; each also has a nanosecond form
   ending in `_ns`. `read_header_timeout` limits the handshake, from accepting
@@ -1948,6 +2028,7 @@ function listen!(
     read_buffer_bytes::Integer=DEFAULT_READ_BUFFER_BYTES,
     listenany::Bool=false,
     compress::Bool=false,
+    invokelatest::Bool=false,
     read_timeout=nothing,
     read_header_timeout=nothing,
     idle_timeout=nothing,
@@ -1970,6 +2051,7 @@ function listen!(
         maxfragmentation=maxfragmentation,
         read_buffer_bytes=read_buffer_bytes,
         compress=compress,
+        invokelatest=invokelatest,
         read_header_timeout_ns=header_ns > 0 ? header_ns : read_ns,
         idle_timeout_ns=idle_ns > 0 ? idle_ns : read_ns,
     )

@@ -7,57 +7,16 @@
 # carried across messages ("context takeover") or reset per message
 # ("no_context_takeover"), per the negotiated parameters.
 #
-# We drive zlib directly (Zlib_jll): the high-level CodecZlib transcode API
+# We drive zlib directly (http_zlib.jl): the high-level CodecZlib transcode API
 # cannot express Z_SYNC_FLUSH and force-resets the window on every call, neither
-# of which is compatible with RFC 7692.
+# of which is compatible with RFC 7692. Negative window bits select raw DEFLATE.
 
-using Zlib_jll: libz
+using ..HTTP: _ZStream, _Z_OK, _Z_STREAM_END, _Z_STREAM_ERROR, _Z_BUF_ERROR, _Z_SYNC_FLUSH,
+    _deflate_init!, _deflate!, _deflate_reset!, _deflate_end!,
+    _inflate_init!, _inflate!, _inflate_reset!, _inflate_end!,
+    _inflate_get_dictionary!, _inflate_set_dictionary!
 
-# z_stream, mirroring zlib's layout (see zlib.h). Field order/types are ABI; a
-# round-trip test guards against drift.
-mutable struct _ZStream
-    next_in::Ptr{UInt8}
-    avail_in::Cuint
-    total_in::Culong
-    next_out::Ptr{UInt8}
-    avail_out::Cuint
-    total_out::Culong
-    msg::Ptr{UInt8}
-    state::Ptr{Cvoid}
-    zalloc::Ptr{Cvoid}
-    zfree::Ptr{Cvoid}
-    opaque::Ptr{Cvoid}
-    data_type::Cint
-    adler::Culong
-    reserved::Culong
-end
-_ZStream() = _ZStream(C_NULL, 0, 0, C_NULL, 0, 0, C_NULL, C_NULL, C_NULL, C_NULL, C_NULL, 0, 0, 0)
-
-const _Z_OK = Cint(0)
-const _Z_STREAM_END = Cint(1)
-const _Z_BUF_ERROR = Cint(-5)
-const _Z_NO_FLUSH = Cint(0)
-const _Z_SYNC_FLUSH = Cint(2)
-const _Z_DEFLATED = Cint(8)
 const _PMCE_TRAILER = UInt8[0x00, 0x00, 0xff, 0xff]
-
-_zlib_version() = unsafe_string(ccall((:zlibVersion, libz), Ptr{UInt8}, ()))
-
-# Negative windowBits selects raw DEFLATE (no header/checksum), exactly what
-# RFC 7692 requires. memLevel 8 / strategy 0 are zlib defaults.
-_deflate_init!(z::_ZStream, level::Integer, windowbits::Integer) =
-    ccall((:deflateInit2_, libz), Cint,
-        (Ref{_ZStream}, Cint, Cint, Cint, Cint, Cint, Cstring, Cint),
-        z, level, _Z_DEFLATED, -windowbits, 8, 0, _zlib_version(), sizeof(_ZStream))
-_deflate!(z::_ZStream, flush::Integer) = ccall((:deflate, libz), Cint, (Ref{_ZStream}, Cint), z, flush)
-_deflate_reset!(z::_ZStream) = ccall((:deflateReset, libz), Cint, (Ref{_ZStream},), z)
-_deflate_end!(z::_ZStream) = ccall((:deflateEnd, libz), Cint, (Ref{_ZStream},), z)
-_inflate_init!(z::_ZStream, windowbits::Integer) =
-    ccall((:inflateInit2_, libz), Cint, (Ref{_ZStream}, Cint, Cstring, Cint),
-        z, -windowbits, _zlib_version(), sizeof(_ZStream))
-_inflate!(z::_ZStream, flush::Integer) = ccall((:inflate, libz), Cint, (Ref{_ZStream}, Cint), z, flush)
-_inflate_reset!(z::_ZStream) = ccall((:inflateReset, libz), Cint, (Ref{_ZStream},), z)
-_inflate_end!(z::_ZStream) = ccall((:inflateEnd, libz), Cint, (Ref{_ZStream},), z)
 
 # Negotiated permessage-deflate parameters (RFC 7692 §7.1). Window bits are the
 # zlib-usable range 9..15 (a peer offering 8 is rejected during negotiation).
@@ -85,9 +44,9 @@ function PMCEContext(params::PMCEParams, is_client::Bool)
     deflate_no_takeover = is_client ? params.client_no_context_takeover : params.server_no_context_takeover
     inflate_no_takeover = is_client ? params.server_no_context_takeover : params.client_no_context_takeover
     deflater = _ZStream()
-    _deflate_init!(deflater, -1, deflate_bits) == _Z_OK || error("permessage-deflate: deflateInit2 failed")
+    _deflate_init!(deflater, -1, -deflate_bits) == _Z_OK || error("permessage-deflate: deflateInit2 failed")
     inflater = _ZStream()
-    _inflate_init!(inflater, 15) == _Z_OK || begin
+    _inflate_init!(inflater, -15) == _Z_OK || begin
         _deflate_end!(deflater)
         error("permessage-deflate: inflateInit2 failed")
     end
@@ -116,7 +75,7 @@ function pmce_compress!(ctx::PMCEContext, payload::AbstractVector{UInt8})::Vecto
         while true
             z.next_out = pointer(buf)
             z.avail_out = length(buf) % Cuint
-            _deflate!(z, _Z_SYNC_FLUSH) == Cint(-2) && error("permessage-deflate: deflate stream error")
+            _deflate!(z, _Z_SYNC_FLUSH) == _Z_STREAM_ERROR && error("permessage-deflate: deflate stream error")
             produced = length(buf) - Int(z.avail_out)
             produced > 0 && append!(out, @view buf[1:produced])
             z.avail_out != 0 && break
@@ -145,6 +104,7 @@ function pmce_decompress!(ctx::PMCEContext, payload::AbstractVector{UInt8}; max_
     end
     out = UInt8[]
     buf = Vector{UInt8}(undef, max(256, 4 * length(input) + 256))
+    stream_ended = false
     GC.@preserve input buf begin
         z.next_in = pointer(input)
         z.avail_in = length(input) % Cuint
@@ -160,12 +120,38 @@ function pmce_decompress!(ctx::PMCEContext, payload::AbstractVector{UInt8}; max_
                     throw(WebSocketProtocolError("permessage-deflate: decompressed message exceeds maximum"))
                 append!(out, @view buf[1:produced])
             end
+            # A block with BFINAL set ends the DEFLATE stream (RFC 7692
+            # §7.2.3.4). zlib then consumes no more input and returns
+            # Z_STREAM_END again, so looping would never end.
+            if code == _Z_STREAM_END
+                stream_ended = true
+                break
+            end
             (z.avail_in == 0 && z.avail_out != 0) && break
             code == _Z_BUF_ERROR && break
         end
     end
-    ctx.inflate_no_takeover && _inflate_reset!(z)
+    if ctx.inflate_no_takeover
+        _inflate_reset!(z)
+    elseif stream_ended
+        _restart_inflate_keeping_window!(z)
+    end
     return out
+end
+
+# zlib inflates nothing after the end of a stream, so the next message needs a
+# new one. With context takeover that message may still refer to this one's
+# data (RFC 7692 §7.2.2), so the new stream starts with the old window.
+function _restart_inflate_keeping_window!(z::_ZStream)::Nothing
+    window = Vector{UInt8}(undef, 32768)
+    len = Ref{Cuint}(0)
+    GC.@preserve window begin
+        _inflate_get_dictionary!(z, window, len) == _Z_OK || error("permessage-deflate: inflateGetDictionary failed")
+        _inflate_reset!(z) == _Z_OK || error("permessage-deflate: inflateReset failed")
+        len[] == 0 || _inflate_set_dictionary!(z, window, len[]) == _Z_OK ||
+            error("permessage-deflate: inflateSetDictionary failed")
+    end
+    return nothing
 end
 
 # ── extension-header negotiation (RFC 7692 §7.1, §9) ─────────────────────────
@@ -177,22 +163,23 @@ function _pmce_parse_extension_header(value::AbstractString)::Vector{Tuple{Strin
     for offer in eachsplit(value, ',')
         parts = collect(eachsplit(offer, ';'))
         isempty(parts) && continue
-        name = strip(parts[1])
+        name = _strip_ows(parts[1])
         isempty(name) && continue
         params = Dict{String,String}()
         for p in @view parts[2:end]
-            kv = split(strip(p), '='; limit=2)
-            key = strip(kv[1])
+            kv = split(_strip_ows(p), '='; limit=2)
+            key = _strip_ows(kv[1])
             isempty(key) && continue
-            params[lowercase(String(key))] = length(kv) == 2 ? strip(kv[2], ['"', ' ']) : ""
+            params[_ascii_lowercase_string(key)] = length(kv) == 2 ? strip(kv[2], ['"', ' ']) : ""
         end
-        push!(offers, (lowercase(String(name)), params))
+        push!(offers, (_ascii_lowercase_string(name), params))
     end
     return offers
 end
 
 _pmce_parse_window_bits(s::AbstractString)::Union{Nothing,Int} = begin
-    n = tryparse(Int, s)
+    # `tryparse` skips Unicode whitespace with `isspace`, which throws on overlong UTF-8.
+    n = isascii(s) ? tryparse(Int, s) : nothing
     (n === nothing || n < 8 || n > 15) ? nothing : n
 end
 

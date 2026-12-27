@@ -19,6 +19,9 @@ mutable struct _H2ServerStreamState
     handler_finished::Bool
     aborted::Bool
     cancel_kind::UInt8
+    # The request's context. It exists before the request does, so a reset that
+    # arrives before the handler starts still cancels it.
+    const context::RequestContext
 end
 
 function _H2ServerStreamState(stream_id::UInt32, max_buffered_bytes::Int=_H2_DEFAULT_MAX_BUFFERED_BYTES)
@@ -44,6 +47,7 @@ function _H2ServerStreamState(stream_id::UInt32, max_buffered_bytes::Int=_H2_DEF
         false,
         false,
         UInt8(0),
+        RequestContext(),
     )
 end
 
@@ -67,6 +71,8 @@ mutable struct _H2SendWindowState
     const idle_timeout_ns::Int64
     @atomic idle_deadline_ns::Int64
     @atomic closed::Bool
+    # Ends waits for send credit at the write deadline.
+    const deadline_watch::_DeadlineWatch
 end
 
 function _H2SendWindowState(write_timeout_ns::Integer=0, idle_timeout_ns::Integer=0)
@@ -85,6 +91,7 @@ function _H2SendWindowState(write_timeout_ns::Integer=0, idle_timeout_ns::Intege
         Int64(idle_timeout_ns),
         Int64(0),
         false,
+        _DeadlineWatch(),
     )
 end
 
@@ -137,6 +144,8 @@ end
 const _H2_ERROR_PROTOCOL = UInt32(0x1)
 const _H2_ERROR_INTERNAL = UInt32(0x2)
 const _H2_ERROR_CANCEL = UInt32(0x8)
+const _H2_ERROR_FLOW_CONTROL = UInt32(0x3)
+const _H2_ERROR_STREAM_CLOSED = UInt32(0x5)
 # RFC 9113 error codes used for stream/connection flood protection.
 const _H2_ERROR_REFUSED_STREAM = UInt32(0x7)
 const _H2_ERROR_ENHANCE_YOUR_CALM = UInt32(0xb)
@@ -171,7 +180,7 @@ end
 # `stream_id`        : the id carried by the HEADERS frame.
 # `max_stream_id`    : the highest client stream id seen so far on the conn.
 # `open_streams`     : number of currently-tracked streams (in `states`).
-# `reset_streams`    : number of streams the peer has opened then RST_STREAM'd.
+# `reset_streams`    : number of streams the peer has reset or made the server reset.
 # `max_concurrent`   : advertised SETTINGS_MAX_CONCURRENT_STREAMS (<=0 disables).
 # `reset_budget`     : reset count beyond which the connection is abusive.
 @inline function _h2_server_new_stream_decision(
@@ -258,6 +267,8 @@ function _fail_h2_send_window_state!(send_state::_H2SendWindowState)::Nothing
     finally
         unlock(send_state.state_lock)
     end
+    # Waits for send credit fail from now on; this ends the watcher of the woken ones.
+    _close_deadline_watch!(send_state.deadline_watch)
     return nothing
 end
 
@@ -295,15 +306,16 @@ function _apply_h2_peer_settings!(
             id = setting.first
             value = setting.second
             if id == UInt16(0x1)
-                header_table_size = Int(value)
+                header_table_size = _h2_settings_limit(value)
             elseif id == UInt16(0x4)
-                value > UInt32(0x7fff_ffff) && throw(ProtocolError("HTTP/2 SETTINGS_INITIAL_WINDOW_SIZE too large"))
+                # RFC 9113 §6.5.2, §6.9.2: both are connection FLOW_CONTROL_ERRORs.
+                value > UInt32(0x7fff_ffff) && throw(ProtocolError("HTTP/2 SETTINGS_INITIAL_WINDOW_SIZE too large", _PROTOCOL_ERROR_FLOW_CONTROL))
                 new_window = Int64(value)
                 delta = new_window - send_state.initial_stream_send_window
                 send_state.initial_stream_send_window = new_window
                 for stream_id in keys(send_state.stream_send_window)
                     updated = send_state.stream_send_window[stream_id] + delta
-                    updated > _H2_FLOW_CONTROL_MAX_WINDOW && throw(ProtocolError("HTTP/2 stream send window overflow"))
+                    updated > _H2_FLOW_CONTROL_MAX_WINDOW && throw(ProtocolError("HTTP/2 stream send window overflow", _PROTOCOL_ERROR_FLOW_CONTROL))
                     send_state.stream_send_window[stream_id] = updated
                 end
             elseif id == UInt16(0x2)
@@ -313,7 +325,7 @@ function _apply_h2_peer_settings!(
                 value > UInt32(16_777_215) && throw(ProtocolError("HTTP/2 SETTINGS_MAX_FRAME_SIZE too large"))
                 send_state.peer_max_send_frame_size = Int(value)
             elseif id == UInt16(0x6)
-                send_state.peer_max_header_list_size = Int(value)
+                send_state.peer_max_header_list_size = _h2_settings_limit(value)
             end
         end
         notify(send_state.window_condition; all=true)
@@ -333,46 +345,41 @@ function _apply_h2_peer_settings!(
     return nothing
 end
 
-function _apply_h2_window_update!(send_state::_H2SendWindowState, frame::WindowUpdateFrame)::Nothing
+# Adds a WINDOW_UPDATE's credit to its window. A window pushed over 2^31 - 1
+# is a FLOW_CONTROL_ERROR (RFC 9113 §6.9.1): for the connection this throws,
+# and for a stream it returns `true`, leaving the window as it was, so the
+# caller resets that stream.
+function _apply_h2_window_update!(send_state::_H2SendWindowState, frame::WindowUpdateFrame)::Bool
     lock(send_state.state_lock)
     try
         increment = Int64(frame.window_size_increment)
         if frame.stream_id == UInt32(0)
             updated = send_state.conn_send_window + increment
-            updated > _H2_FLOW_CONTROL_MAX_WINDOW && throw(ProtocolError("HTTP/2 connection send window overflow"))
+            updated > _H2_FLOW_CONTROL_MAX_WINDOW && throw(ProtocolError("HTTP/2 connection send window overflow", _PROTOCOL_ERROR_FLOW_CONTROL))
             send_state.conn_send_window = updated
         elseif haskey(send_state.stream_send_window, frame.stream_id)
             updated = send_state.stream_send_window[frame.stream_id] + increment
-            updated > _H2_FLOW_CONTROL_MAX_WINDOW && throw(ProtocolError("HTTP/2 stream send window overflow"))
+            updated > _H2_FLOW_CONTROL_MAX_WINDOW && return true
             send_state.stream_send_window[frame.stream_id] = updated
         else
-            return nothing
+            return false
         end
         notify(send_state.window_condition; all=true)
     finally
         unlock(send_state.state_lock)
     end
-    return nothing
+    return false
 end
 
+# Waits once for `window_condition`; the caller rechecks the windows. Callers hold
+# `state_lock`.
 function _wait_h2_send_window_locked!(
     send_state::_H2SendWindowState,
     deadline_ns::Int64;
     clock_ns::Function=time_ns,
-    wait_ns::Function=IOPoll.sleep_ns,
 )::Nothing
-    if deadline_ns == 0
-        wait(send_state.window_condition)
-        return nothing
-    end
-    remaining_ns = deadline_ns - Int64(clock_ns())
-    remaining_ns <= 0 && throw(IOPoll.DeadlineExceededError())
-    unlock(send_state.state_lock)
-    try
-        wait_ns(min(remaining_ns, Int64(1_000_000)))
-    finally
-        lock(send_state.state_lock)
-    end
+    deadline_ns != 0 && Int64(clock_ns()) >= deadline_ns && throw(IOPoll.DeadlineExceededError())
+    _wait_until!(send_state.deadline_watch, send_state.window_condition, deadline_ns)
     return nothing
 end
 
@@ -496,9 +503,13 @@ function _set_h2_server_stream_cancelled!(
     finish_if_unstarted::Bool=false,
 )::Int
     discarded = 0
+    first_cancel = false
     lock(state.lock)
     try
-        state.cancel_kind == UInt8(_H2_SERVER_STREAM_OPEN) && (state.cancel_kind = UInt8(kind))
+        if state.cancel_kind == UInt8(_H2_SERVER_STREAM_OPEN)
+            state.cancel_kind = UInt8(kind)
+            first_cancel = true
+        end
         aborted && (state.aborted = true)
         state.stream_done = true
         discard_body && (discarded = _take_h2_server_unread_bytes!(state))
@@ -507,6 +518,8 @@ function _set_h2_server_stream_cancelled!(
     finally
         unlock(state.lock)
     end
+    # A running handler learns from its request context that no response can be sent.
+    first_cancel && cancel!(state.context; message=_h2_server_stream_exception(kind).message)
     return discarded
 end
 
@@ -762,13 +775,18 @@ function _h2_preface_prefix_matches(prefix::Vector{UInt8})::Bool
     return true
 end
 
-function _probe_h2_preface!(server::Server, conn::TCP.Conn)::Tuple{Bool,_ServerPrefaceConn{TCP.Conn}}
-    # With h2c off, read nothing: the h1 path arms its own header deadline.
-    server.allow_h2c || return false, _ServerPrefaceConn(UInt8[], conn)
+function _probe_h2_preface!(server::Server, conn::TCP.Conn, buffered::Union{Nothing,Vector{UInt8}}=nothing)::Tuple{Bool,_ServerPrefaceConn{TCP.Conn}}
+    prefix = buffered === nothing ? UInt8[] : buffered
+    # With h2c off, replay any bytes already consumed into the HTTP/1 reader.
+    server.allow_h2c || return false, _ServerPrefaceConn(prefix, conn)
     # Cleartext HTTP/2 has no ALPN, so we sniff enough of the connection preface
     # to choose h2 and replay the same bytes into the h1 parser otherwise.
-    _set_read_deadline_for_header!(server, conn)
-    prefix = UInt8[]
+    buffered === nothing && _set_read_deadline_for_header!(server, conn)
+    # A read by the event loop can include frames after the preface.
+    for i in 1:min(length(prefix), length(_H2_PREFACE))
+        prefix[i] == _H2_PREFACE[i] || return false, _ServerPrefaceConn(prefix, conn)
+    end
+    length(prefix) >= length(_H2_PREFACE) && return true, _ServerPrefaceConn(prefix, conn)
     chunk = Vector{UInt8}(undef, 1)
     while length(prefix) < length(_H2_PREFACE)
         n = readbytes!(conn, chunk, 1)
@@ -868,15 +886,17 @@ function _write_data_frames_h2_server!(
         send_state.peer_max_send_frame_size
     end
     max_frame_size = min(Int(_H2_SERVER_MAX_DATA_FRAME_SIZE), peer_max)
-    # Each pass reserves send window (at most one frame's worth), copies the
-    # DATA frame header and payload into one buffer, and writes it in one call.
+    # Each pass reserves send window, copies the DATA frame headers and payload
+    # into `out`, and writes it in one call. Writes finish before returning, so
+    # every pass reuses `out`.
+    out = UInt8[]
     while offset <= total_len
         first_chunk = _reserve_h2_send_window!(send_state, stream_id, total_len - offset + 1, write_deadline_ns)
         first_chunk <= 0 && continue
-        # Pre-size an output Vector that fits this batch exactly.
+        # Size `out` to fit this batch exactly.
         n_frames_first = cld(first_chunk, max_frame_size)
         batch_len = first_chunk + 9 * n_frames_first
-        out = Vector{UInt8}(undef, batch_len)
+        resize!(out, batch_len)
         out_pos = 1
         # Emit frames covering this reservation.
         remaining_in_res = first_chunk
@@ -927,6 +947,13 @@ end
     return server.read_header_timeout_ns > 0 ? server.read_header_timeout_ns : server.read_timeout_ns
 end
 
+# How long a header block may take from its HEADERS frame to END_HEADERS.
+@inline _h2_header_block_timeout_ns(server::Server)::Int64 =
+    server.read_header_timeout_ns > 0 ? server.read_header_timeout_ns : server.read_timeout_ns
+
+# While a header block is open (`continuation_stream` is set), every frame read
+# gets the block's own deadline, set when its HEADERS frame arrived, so a peer
+# that sends CONTINUATION frames slowly cannot keep the block open longer.
 function _set_h2_frame_read_deadline!(
     server::Server,
     conn::Union{TCP.Conn,TLS.Conn},
@@ -934,11 +961,12 @@ function _set_h2_frame_read_deadline!(
     states::Dict{UInt32,_H2ServerStreamState},
     send_state::_H2SendWindowState,
     continuation_stream::UInt32,
+    header_block_deadline_ns::Int64,
 )::Nothing
     lock(states_lock)
     try
         deadline = if continuation_stream != UInt32(0)
-            _deadline_after(server.read_header_timeout_ns > 0 ? server.read_header_timeout_ns : server.read_timeout_ns)
+            header_block_deadline_ns
         elseif !isempty(states)
             _deadline_after(server.read_timeout_ns)
         else
@@ -1072,7 +1100,12 @@ function _validate_h2_request_headers!(headers::Vector{HeaderField})::Tuple{Stri
     return method::String, scheme, path, authority, out_headers
 end
 
-function _decode_h2_request(headers::Vector{HeaderField}, body::AbstractBody, stream_done::Bool=false)::Request
+function _decode_h2_request(
+    headers::Vector{HeaderField},
+    body::AbstractBody,
+    stream_done::Bool=false,
+    context::RequestContext=RequestContext(),
+)::Request
     method, _scheme, path, authority, out_headers = _validate_h2_request_headers!(headers)
     target = method == "CONNECT" ? authority::String : (path::String)
     host = authority === nothing ? header(out_headers, "Host") : authority
@@ -1101,6 +1134,7 @@ function _decode_h2_request(headers::Vector{HeaderField}, body::AbstractBody, st
         content_length=content_length,
         proto_major=2,
         proto_minor=0,
+        context=context,
     )
 end
 
@@ -1125,9 +1159,20 @@ function _h2_trailer_header_fields(trailers::Headers)::Vector{HeaderField}
     return header_fields
 end
 
+# The client chose SETTINGS_MAX_HEADER_LIST_SIZE (RFC 9113 §6.5.2), so a header
+# block over it is the client's limit, not a server failure: the stream is reset
+# without logging an error.
+@inline function _check_h2_peer_header_list_size(header_fields::Vector{HeaderField}, max_header_list_size::Int)::Nothing
+    max_header_list_size > 0 && _header_list_size(header_fields) > max_header_list_size &&
+        throw(ProtocolError("HTTP/2 response header block exceeds peer SETTINGS_MAX_HEADER_LIST_SIZE", _PROTOCOL_ERROR_PEER_HEADER_LIST))
+    return nothing
+end
+
+@inline _is_h2_peer_header_list_error(err)::Bool = err isa ProtocolError && (err::ProtocolError).code == _PROTOCOL_ERROR_PEER_HEADER_LIST
+
 # Callers hold the write lock: the encoder's table changes must reach the wire in order.
 function _encode_h2_header_fields!(encoder::Encoder, header_fields::Vector{HeaderField}, max_header_list_size::Int)::Vector{UInt8}
-    max_header_list_size > 0 && _header_list_size(header_fields) > max_header_list_size && throw(ProtocolError("HTTP/2 response header block exceeds peer SETTINGS_MAX_HEADER_LIST_SIZE"))
+    _check_h2_peer_header_list_size(header_fields, max_header_list_size)
     return encode_header_block(encoder, header_fields)
 end
 
@@ -1398,6 +1443,10 @@ function _write_h2_headers_and_first_batch!(
         send_state.peer_max_send_frame_size
     end
     server_max = min(Int(_H2_SERVER_MAX_DATA_FRAME_SIZE), peer_max)
+    # Before taking send credit: the encode below would throw for these
+    # headers, and credit taken for a DATA frame never sent would be lost to
+    # the connection.
+    _check_h2_peer_header_list_size(header_fields, max_header_list_size)
     # Take only the credit available now for the first DATA frame: HEADERS are
     # not flow-controlled and must not wait for WINDOW_UPDATE.
     first_chunk = total_len == 0 ? 0 : _reserve_h2_send_window!(send_state, stream_id, total_len; block=false)
@@ -1496,7 +1545,10 @@ function _handle_h2_stream!(
     lock(state.lock)
     try
         stream_done = state.stream_done
-        if state.stream_done && _h2_server_available_bytes(state) == 0
+        # A reset also ends the stream and drops its buffered bytes, so only a
+        # stream the client ended has an empty body. The body of a reset stream
+        # raises the reset when read.
+        if state.stream_done && state.cancel_kind == UInt8(_H2_SERVER_STREAM_OPEN) && _h2_server_available_bytes(state) == 0
             request_body = EmptyBody()
         else
             request_body = _H2ServerBody(conn, write_lock, states_lock, states, stream_id, tracked, state, send_state, false)
@@ -1505,7 +1557,7 @@ function _handle_h2_stream!(
         unlock(state.lock)
     end
     try
-        request = _decode_h2_request(decoded_headers, request_body::AbstractBody, stream_done)
+        request = _decode_h2_request(decoded_headers, request_body::AbstractBody, stream_done, state.context)
         request.trailers = state.trailers
         lock(state.lock)
         try
@@ -1516,7 +1568,7 @@ function _handle_h2_stream!(
         if server.stream
             stream = Stream(server, tracked, conn, write_lock, send_state, stream_id, request)
             try
-                server.handler(stream)
+                _call_handler(server, stream)
                 if !(@atomic :acquire stream.write_closed)
                     closewrite(stream)
                 end
@@ -1563,7 +1615,7 @@ function _handle_h2_stream!(
                 return nothing
             end
             response = try
-                server.handler(handler_request)
+                _call_handler(server, handler_request)
             catch err
                 _log_handler_error(err, catch_backtrace(), request, conn)
                 _write_h2_response!(
@@ -1621,8 +1673,10 @@ function _handle_h2_stream!(
         end
         if !(stream_cancelled || (@atomic :acquire send_state.closed))
             # The response could not be sent; reset the stream so the client
-            # does not wait for it. A peer that went away needs no log.
-            _is_h2_transport_error(err) || @error "h2 server could not send the response" exception = err
+            # does not wait for it. A peer that went away, or whose header
+            # list limit the response exceeds, needs no log.
+            _is_h2_transport_error(err) || _is_h2_peer_header_list_error(err) ||
+                @error "h2 server could not send the response" exception = err
             _fail_h2_server_stream!(server, tracked, conn, write_lock, states_lock, states, send_state, state, _H2_ERROR_INTERNAL)
         end
     finally
@@ -1638,6 +1692,9 @@ function _handle_h2_stream!(
     return nothing
 end
 
+# Starts the handler for a stream whose header block is complete. Returns `true`
+# when the client's request was malformed and the stream was reset instead
+# (so the caller can count the reset), `false` otherwise.
 function _dispatch_h2_stream!(
     server::Server,
     tracked::_ServerConn,
@@ -1647,13 +1704,13 @@ function _dispatch_h2_stream!(
     states_lock::ReentrantLock,
     states::Dict{UInt32,_H2ServerStreamState},
     state::_H2ServerStreamState,
-)::Nothing
+)::Bool
     decoded_headers = nothing
     body_end_error = false
     lock(state.lock)
     try
-        state.handler_started && return nothing
-        state.headers_complete || return nothing
+        state.handler_started && return false
+        state.headers_complete || return false
         state.decoded_headers === nothing && throw(ProtocolError("HTTP/2 request missing decoded headers"))
         decoded_headers = copy(state.decoded_headers::Vector{HeaderField})
     finally
@@ -1663,7 +1720,7 @@ function _dispatch_h2_stream!(
     declared_body_bytes = _parse_content_length(request_headers)
     lock(state.lock)
     try
-        state.handler_started && return nothing
+        state.handler_started && return false
         state.declared_body_bytes = declared_body_bytes
         if state.stream_done
             try
@@ -1682,13 +1739,47 @@ function _dispatch_h2_stream!(
     end
     if body_end_error
         _fail_h2_server_stream!(server, tracked, conn, write_lock, states_lock, states, send_state, state, _H2_ERROR_PROTOCOL)
-        return nothing
+        return true
     end
     @_spawn_interactive _handle_h2_stream!(
         server, tracked, conn, write_lock, send_state, states_lock, states,
         state.stream_id, state, decoded_headers::Vector{HeaderField},
     )
-    return nothing
+    return false
+end
+
+# Count a reset the client forced — its own RST_STREAM, or a reset the server
+# sends because the client's frames broke the stream (the MadeYouReset pattern,
+# CVE-2025-8671) — toward the Rapid-Reset budget. Both drive the same unbounded
+# stream churn while the client keeps its own concurrent-stream count low. Once
+# the count passes the budget the connection is abusive: send
+# GOAWAY(ENHANCE_YOUR_CALM) once and stop accepting new streams. Returns the
+# updated count.
+function _note_h2_forced_reset!(
+    conn::Union{TCP.Conn,TLS.Conn},
+    write_lock::ReentrantLock,
+    conn_control::_H2ServerConnControl,
+    reset_stream_count::Int,
+    rapid_reset_budget::Int,
+    max_stream_id::UInt32,
+    write_deadline_ns::Int64,
+)::Int
+    reset_stream_count += 1
+    if rapid_reset_budget > 0 && reset_stream_count > rapid_reset_budget &&
+        !(@atomic :acquire conn_control.goaway_sent)
+        @try_ignore begin
+            _write_frame_h2_server_threadsafe!(
+                write_lock,
+                conn,
+                GoAwayFrame(max_stream_id, _H2_ERROR_ENHANCE_YOUR_CALM, UInt8[]),
+                write_deadline_ns,
+            )
+        end
+        @atomic :release conn_control.goaway_sent = true
+        @atomic :release conn_control.shutdown_requested = true
+        @atomic :release conn_control.graceful_last_stream_id = max_stream_id
+    end
+    return reset_stream_count
 end
 
 function _try_write_h2_goaway!(
@@ -1704,6 +1795,18 @@ function _try_write_h2_goaway!(
     return nothing
 end
 
+# The GOAWAY error code for a connection error raised by the read loop.
+@inline function _h2_goaway_error_code(err::Exception)::UInt32
+    err isa ProtocolError && (err::ProtocolError).code == _PROTOCOL_ERROR_FLOW_CONTROL && return _H2_ERROR_FLOW_CONTROL
+    return _H2_ERROR_PROTOCOL
+end
+
+# Whether a nonzero `stream_id` names a stream the client has not opened. The
+# server opens no streams (it never pushes), so every even id is idle too
+# (RFC 9113 §5.1).
+@inline _h2_server_stream_idle(stream_id::UInt32, max_stream_id::UInt32)::Bool =
+    iseven(stream_id) || stream_id > max_stream_id
+
 function _request_h2_conn_shutdown!(
     conn::Union{TCP.Conn,TLS.Conn},
     write_lock::ReentrantLock,
@@ -1712,9 +1815,21 @@ function _request_h2_conn_shutdown!(
 )::Nothing
     @atomic :release control.shutdown_requested = true
     (@atomic :acquire control.goaway_sent) && return nothing
-    last_stream_id = @atomic :acquire control.graceful_last_stream_id
-    _try_write_h2_goaway!(conn, write_lock, last_stream_id, UInt32(0), write_deadline_ns)
-    @atomic :release control.goaway_sent = true
+    # Waiting for a busy writer has no socket deadline. The shutdown loop
+    # retries GOAWAY while active streams drain, up to the caller's deadline.
+    if write_deadline_ns > 0
+        trylock(write_lock) || return nothing
+    else
+        lock(write_lock)
+    end
+    try
+        (@atomic :acquire control.goaway_sent) && return nothing
+        last_stream_id = @atomic :acquire control.graceful_last_stream_id
+        _try_write_h2_goaway!(conn, write_lock, last_stream_id, UInt32(0), write_deadline_ns)
+        @atomic :release control.goaway_sent = true
+    finally
+        unlock(write_lock)
+    end
     return nothing
 end
 
@@ -1745,11 +1860,12 @@ function _h2_server_refuse_stream!(
     block = copy(hf.header_block_fragment)
     block_bytes = _h2_charge_header_block_frame(0, block, max_header_block_bytes)
     end_headers = hf.end_headers
+    # The whole block must arrive within the request-header timeout.
+    deadline_ns = _deadline_after(_h2_header_block_timeout_ns(server))
     while !end_headers
         # The peer must complete the header block with CONTINUATION frames for
-        # this same stream before any other frame (RFC 9113 §6.10). Reuse the
-        # request-header read deadline so a stalled block cannot hold the slot.
-        _set_read_deadline!(conn, _deadline_after(server.read_header_timeout_ns > 0 ? server.read_header_timeout_ns : server.read_timeout_ns))
+        # this same stream before any other frame (RFC 9113 §6.10).
+        _set_read_deadline!(conn, deadline_ns)
         frame = read_frame!(reader)
         frame isa ContinuationFrame || throw(ProtocolError("expected CONTINUATION for stream $(hf.stream_id)"))
         cf = frame::ContinuationFrame
@@ -1784,13 +1900,16 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
     conn_control = _H2ServerConnControl()
     states = Dict{UInt32,_H2ServerStreamState}()
     continuation_stream = UInt32(0)
+    # When the open header block must be complete (0: no limit).
+    header_block_deadline_ns = Int64(0)
     # Size of the header block being received; see `_h2_charge_header_block_frame`.
     header_block_bytes = 0
     max_stream_id = UInt32(0)
     peer_goaway_last_stream_id = typemax(UInt32)
     # Per-connection stream-flood limits.
     max_concurrent_streams = server.max_concurrent_streams
-    # Number of streams the peer has opened and then reset/closed via RST_STREAM.
+    # Number of streams the peer has reset with RST_STREAM or made the server
+    # reset (see `_note_h2_forced_reset!`).
     # Tracked to detect the CVE-2023-44487 "Rapid Reset" pattern, where the peer
     # keeps its own concurrent-stream count low by immediately cancelling each
     # stream it opens.
@@ -1800,6 +1919,7 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
     rapid_reset_budget = max_concurrent_streams > 0 ?
         max_concurrent_streams + _H2_RAPID_RESET_ALLOWANCE : 0
     close_kind = _H2_CONN_CLOSE_CLEAN
+    goaway_code = _H2_ERROR_PROTOCOL
     try
         preface = _read_exact_h2_server!(reader_source, length(_H2_PREFACE))
         preface == _H2_PREFACE || throw(ProtocolError("invalid h2 client preface"))
@@ -1830,7 +1950,7 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
             # A graceful shutdown keeps reading until the streams its GOAWAY
             # covered are done; they still need WINDOW_UPDATE, PING, and DATA.
             _server_shutting_down(server) && !_h2_server_has_active_streams(states_lock, states) && return nothing
-            _set_h2_frame_read_deadline!(server, conn, states_lock, states, send_state, continuation_stream)
+            _set_h2_frame_read_deadline!(server, conn, states_lock, states, send_state, continuation_stream, header_block_deadline_ns)
             frame = try
                 read_frame!(reader)
             catch err
@@ -1860,12 +1980,32 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
                 continue
             end
             if frame isa WindowUpdateFrame
-                _apply_h2_window_update!(send_state, frame::WindowUpdateFrame)
+                wu = frame::WindowUpdateFrame
+                wu.stream_id != UInt32(0) && _h2_server_stream_idle(wu.stream_id, max_stream_id) &&
+                    throw(ProtocolError("HTTP/2 WINDOW_UPDATE for idle stream $(wu.stream_id)"))
+                if _apply_h2_window_update!(send_state, wu)
+                    lock(states_lock)
+                    state = try
+                        get(states, wu.stream_id, nothing)
+                    finally
+                        unlock(states_lock)
+                    end
+                    if state !== nothing
+                        _fail_h2_server_stream!(server, tracked, conn, write_lock, states_lock, states, send_state, state, _H2_ERROR_FLOW_CONTROL)
+                        reset_stream_count = _note_h2_forced_reset!(
+                            conn, write_lock, conn_control, reset_stream_count,
+                            rapid_reset_budget, max_stream_id, _server_write_deadline_ns(server))
+                    end
+                end
                 continue
             end
+            # A client cannot push (RFC 9113 §8.4).
+            frame isa PushPromiseFrame && throw(ProtocolError("HTTP/2 clients must not send PUSH_PROMISE"))
             if frame isa RSTStreamFrame
                 rst = frame::RSTStreamFrame
                 rst.stream_id == UInt32(0) && throw(ProtocolError("RST_STREAM stream id must be non-zero"))
+                # RFC 9113 §6.4: resetting a stream that was never opened is a connection error.
+                _h2_server_stream_idle(rst.stream_id, max_stream_id) && throw(ProtocolError("HTTP/2 RST_STREAM for idle stream $(rst.stream_id)"))
                 lock(states_lock)
                 state = try
                     get(() -> nothing, states, rst.stream_id)
@@ -1887,28 +2027,12 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
                 _unregister_h2_send_window!(send_state, rst.stream_id)
                 _send_h2_server_window_updates!(conn, write_lock, send_state, rst.stream_id, discarded, false)
                 _maybe_cleanup_h2_server_state!(tracked, states_lock, states, state, send_state)
-                if first_reset
-                    reset_stream_count += 1
-                    # Rapid Reset (CVE-2023-44487): a peer that keeps opening and
-                    # immediately resetting streams drives unbounded handler/task
-                    # creation while keeping its own concurrent-stream count low.
-                    # Past the budget, send GOAWAY(ENHANCE_YOUR_CALM) and refuse
-                    # any further new streams by draining the connection.
-                    if rapid_reset_budget > 0 && reset_stream_count > rapid_reset_budget &&
-                        !(@atomic :acquire conn_control.goaway_sent)
-                        @try_ignore begin
-                            _write_frame_h2_server_threadsafe!(
-                                write_lock,
-                                conn,
-                                GoAwayFrame(max_stream_id, _H2_ERROR_ENHANCE_YOUR_CALM, UInt8[]),
-                                _server_write_deadline_ns(server),
-                            )
-                        end
-                        @atomic :release conn_control.goaway_sent = true
-                        @atomic :release conn_control.shutdown_requested = true
-                        @atomic :release conn_control.graceful_last_stream_id = max_stream_id
-                    end
-                end
+                # Rapid Reset (CVE-2023-44487): a peer that keeps opening and
+                # immediately resetting streams drives unbounded handler/task
+                # creation while keeping its own concurrent-stream count low.
+                first_reset && (reset_stream_count = _note_h2_forced_reset!(
+                    conn, write_lock, conn_control, reset_stream_count,
+                    rapid_reset_budget, max_stream_id, _server_write_deadline_ns(server)))
                 continue
             end
             if frame isa GoAwayFrame
@@ -2026,7 +2150,10 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
                         end
                         state.header_block_end_stream && (stream_error = _end_h2_server_stream_locked!(state))
                     end
-                    hf.end_headers || (continuation_stream = hf.stream_id)
+                    if !hf.end_headers
+                        continuation_stream = hf.stream_id
+                        header_block_deadline_ns = _deadline_after(_h2_header_block_timeout_ns(server))
+                    end
                     notify(state.condition)
                 finally
                     unlock(state.lock)
@@ -2034,11 +2161,18 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
                 _update_h2_server_conn_state!(tracked, states_lock, states)
                 if stream_error
                     _fail_h2_server_stream!(server, tracked, conn, write_lock, states_lock, states, send_state, state, _H2_ERROR_PROTOCOL)
+                    reset_stream_count = _note_h2_forced_reset!(
+                        conn, write_lock, conn_control, reset_stream_count,
+                        rapid_reset_budget, max_stream_id, _server_write_deadline_ns(server))
                     continue
                 end
                 if hf.end_headers
                     continuation_stream = UInt32(0)
-                    !state.trailers_complete && _dispatch_h2_stream!(server, tracked, conn, write_lock, send_state, states_lock, states, state)
+                    if !state.trailers_complete && _dispatch_h2_stream!(server, tracked, conn, write_lock, send_state, states_lock, states, state)
+                        reset_stream_count = _note_h2_forced_reset!(
+                            conn, write_lock, conn_control, reset_stream_count,
+                            rapid_reset_budget, max_stream_id, _server_write_deadline_ns(server))
+                    end
                 end
                 continue
             end
@@ -2080,9 +2214,16 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
                 end
                 if stream_error
                     _fail_h2_server_stream!(server, tracked, conn, write_lock, states_lock, states, send_state, state, _H2_ERROR_PROTOCOL)
+                    reset_stream_count = _note_h2_forced_reset!(
+                        conn, write_lock, conn_control, reset_stream_count,
+                        rapid_reset_budget, max_stream_id, _server_write_deadline_ns(server))
                     continue
                 end
-                cf.end_headers && !state.trailers_complete && _dispatch_h2_stream!(server, tracked, conn, write_lock, send_state, states_lock, states, state)
+                if cf.end_headers && !state.trailers_complete && _dispatch_h2_stream!(server, tracked, conn, write_lock, send_state, states_lock, states, state)
+                    reset_stream_count = _note_h2_forced_reset!(
+                        conn, write_lock, conn_control, reset_stream_count,
+                        rapid_reset_budget, max_stream_id, _server_write_deadline_ns(server))
+                end
                 continue
             end
             if frame isa DataFrame
@@ -2093,7 +2234,7 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
                 # against the connection window, whatever becomes of the frame.
                 frame_bytes = length(df.data) + df.padding
                 (@atomic send_state.conn_recv_window -= frame_bytes) >= 0 ||
-                    throw(ProtocolError("HTTP/2 DATA exceeded the connection flow-control window"))
+                    throw(ProtocolError("HTTP/2 DATA exceeded the connection flow-control window", _PROTOCOL_ERROR_FLOW_CONTROL))
                 lock(states_lock)
                 state = try
                     get(states, df.stream_id, nothing)
@@ -2108,13 +2249,16 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
                     continue
                 end
                 stream_error = false
+                error_code = _H2_ERROR_PROTOCOL
                 # Set for DATA that is not buffered for the handler, whose credit goes back now.
                 dropped = false
                 lock(state.lock)
                 try
                     state.headers_complete || throw(ProtocolError("DATA frame received before END_HEADERS"))
                     if state.stream_done || state.trailers_complete
+                        # The client already ended the stream (RFC 9113 §6.1).
                         stream_error = true
+                        error_code = _H2_ERROR_STREAM_CLOSED
                         dropped = true
                     elseif state.aborted
                         dropped = true
@@ -2127,7 +2271,7 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
                             dropped = true
                         else
                             available_after = _h2_server_available_bytes(state) + length(df.data)
-                            available_after <= state.max_buffered_bytes || throw(ProtocolError("HTTP/2 request body exceeded buffered server limit"))
+                            available_after <= state.max_buffered_bytes || throw(ProtocolError("HTTP/2 request body exceeded buffered server limit", _PROTOCOL_ERROR_FLOW_CONTROL))
                             append!(state.body, df.data)
                             state.received_body_bytes = new_received
                             if df.end_stream
@@ -2148,6 +2292,16 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
                 finally
                     unlock(state.lock)
                 end
+                # The reset goes out before the returned credit.
+                if stream_error
+                    _fail_h2_server_stream!(server, tracked, conn, write_lock, states_lock, states, send_state, state, error_code)
+                    # MadeYouReset (CVE-2025-8671): a client whose DATA keeps
+                    # forcing the server to reset streams is as abusive as one
+                    # that resets them itself.
+                    reset_stream_count = _note_h2_forced_reset!(
+                        conn, write_lock, conn_control, reset_stream_count,
+                        rapid_reset_budget, max_stream_id, _server_write_deadline_ns(server))
+                end
                 if dropped
                     _send_h2_server_window_updates!(conn, write_lock, send_state, df.stream_id, frame_bytes, false)
                 else
@@ -2155,22 +2309,26 @@ function _serve_h2_conn!(server::Server, tracked::_ServerConn, reader_source)::N
                     # the stream level only while the stream can carry more DATA.
                     _send_h2_server_window_updates!(conn, write_lock, send_state, df.stream_id, df.padding, !df.end_stream && !stream_error)
                 end
-                if stream_error
-                    _fail_h2_server_stream!(server, tracked, conn, write_lock, states_lock, states, send_state, state, _H2_ERROR_PROTOCOL)
-                elseif dropped
-                    _maybe_cleanup_h2_server_state!(tracked, states_lock, states, state, send_state)
-                end
+                dropped && !stream_error && _maybe_cleanup_h2_server_state!(tracked, states_lock, states, state, send_state)
                 continue
             end
         end
     catch err
         close_kind = _classify_h2_conn_close(err::Exception)
         close_kind == _H2_CONN_CLOSE_INTERNAL && rethrow(err)
+        goaway_code = _h2_goaway_error_code(err::Exception)
         return nothing
     finally
-        close_kind == _H2_CONN_CLOSE_PROTOCOL && _try_write_h2_goaway!(conn, write_lock, max_stream_id, UInt32(0x1), _server_write_deadline_ns(server))
+        close_kind == _H2_CONN_CLOSE_PROTOCOL && _try_write_h2_goaway!(conn, write_lock, max_stream_id, goaway_code, _server_write_deadline_ns(server))
         _fail_h2_send_window_state!(send_state)
         _fail_h2_server_streams!(states_lock, states, send_state)
+        if close_kind == _H2_CONN_CLOSE_PROTOCOL
+            # The client usually has frames in flight. Closing with them unread
+            # resets the connection, which drops a GOAWAY not yet delivered, so
+            # half-close and drain first, as the HTTP/1 server does (bounded).
+            @try_ignore _close_server_write!(conn)
+            _drain_before_close!(conn)
+        end
         _set_conn_shutdown_hook!(tracked, nothing)
         _finalize_server_conn!(server, tracked)
     end

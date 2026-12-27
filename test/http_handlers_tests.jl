@@ -132,6 +132,30 @@ end
     @test query_router(HT.Request("GET", "http://example.test/api/widgets/77?expand=true")) == ("77", "/api/widgets/{name}")
 end
 
+@testset "HTTP router matches percent-decoded segments" begin
+    router = HT.Router(_ -> "404", _ -> "405")
+    HT.register!(router, "GET", "/admin/**", _ -> "admin")
+    HT.register!(router, "GET", "/my%20files/**", _ -> "files")
+    HT.register!(router, "GET", "/users/{id}", req -> "user:" * HT.getparam(req, "id"))
+    HT.register!(router, "GET", "/n/{id:[0-9]+}", req -> "n:" * HT.getparam(req, "id"))
+    HT.register!(router, "GET", "/**", _ -> "public")
+    # Handlers such as `fileserver` read the decoded path, so every spelling of
+    # a segment must take the same route.
+    for target in ("/admin/x", "/%61dmin/x", "/%61%64%6D%69%6E/x", "http://h/%61dmin/x")
+        @test router(HT.Request("GET", target)) == "admin"
+    end
+    @test router(HT.Request("GET", "/my%20%66iles/x")) == "files"
+    # Patterns see the decoded segment; variables keep the text as sent.
+    @test router(HT.Request("GET", "/n/%31%32")) == "n:%31%32"
+    @test router(HT.Request("GET", "/users/a%20b,c%2Cd")) == "user:a%20b,c%2Cd"
+    # An encoded slash stays inside its segment.
+    @test router(HT.Request("GET", "/users/a%2Fb")) == "user:a%2Fb"
+    @test router(HT.Request("GET", "/admin%2Fx")) == "public"
+    # A segment that does not decode is matched as written.
+    @test router(HT.Request("GET", "/users/100%")) == "user:100%"
+    @test_throws ArgumentError HT.register!(router, "GET", "/a/%2A", _ -> "")
+end
+
 @testset "HTTP handlers cookie middleware" begin
     headers = HT.Headers()
     HT.setheader(headers, "Cookie", "abc=def; mode=test")
@@ -176,6 +200,37 @@ end
     slow_context = take!(slow_started)
     @test HT.canceled(slow_context)
     put!(release_slow, nothing)
+
+    # Canceling the request, as the server does when the client goes away,
+    # reaches a handler that is already running.
+    request = HT.Request("GET", "/")
+    running = Channel{HT.RequestContext}(1)
+    finish = Channel{Nothing}(1)
+    watched = HT.Handlers.handlertimeout(60.0)(req -> begin
+        put!(running, HT.get_request_context(req))
+        take!(finish)
+        return _response_with_text("done")
+    end)
+    watched_task = errormonitor(Threads.@spawn watched(request))
+    handler_context = take!(running)
+    @test !HT.canceled(handler_context)
+    HT.cancel!(HT.get_request_context(request))
+    @test HT.canceled(handler_context)
+    put!(finish, nothing)
+    @test fetch(watched_task).status == 200
+
+    # A request canceled before the middleware runs starts its handler canceled.
+    gone = HT.Request("GET", "/")
+    HT.cancel!(HT.get_request_context(gone); message = "client gone")
+    gone_context = Channel{HT.RequestContext}(1)
+    late = HT.Handlers.handlertimeout(60.0)(req -> begin
+        put!(gone_context, HT.get_request_context(req))
+        return _response_with_text("done")
+    end)
+    @test late(gone).status == 200
+    late_context = take!(gone_context)
+    @test HT.canceled(late_context)
+    @test HT._cancel_message(late_context) == "client gone"
 end
 
 function _logging_stream_request(stream)
@@ -587,6 +642,41 @@ end
     end
 end
 
+@testset "invokelatest = true lets a server see methods defined after it starts" begin
+    # `@eval` defines each late handler in a newer world than the server task's.
+    for invokelatest in (false, true)
+        router = HT.Router()
+        stream_router = HT.Router()
+        # Server tasks inherit the logger, which keeps the expected 500s out of the test log.
+        server, stream_server = Logging.with_logger(Logging.NullLogger()) do
+            HT.serve!(router, "127.0.0.1", 0; listenany = true, invokelatest),
+            HT.listen!(stream_router, "127.0.0.1", 0; listenany = true, invokelatest)
+        end
+        @test server.invokelatest == invokelatest
+        try
+            HT.register!(router, "GET", "/late", @eval req -> HT.Response(200, "late"))
+            HT.register!(stream_router, "GET", "/late", @eval stream -> begin
+                HT.setstatus(stream, 200)
+                write(stream, "late stream")
+                nothing
+            end)
+            for protocol in (:h1, :h2)
+                resp = HT.get("http://$(HT.server_addr(server))/late"; protocol, status_exception = false, retry = false)
+                @test resp.status == (invokelatest ? 200 : 500)
+                invokelatest && @test String(resp.body) == "late"
+                resp = HT.get("http://$(HT.server_addr(stream_server))/late"; protocol, status_exception = false, retry = false)
+                @test resp.status == (invokelatest ? 200 : 500)
+                invokelatest && @test String(resp.body) == "late stream"
+            end
+        finally
+            HT.forceclose(server)
+            HT.forceclose(stream_server)
+            wait(server)
+            wait(stream_server)
+        end
+    end
+end
+
 @testset "Access log status matches non-Exception handler failures" begin
     for stream in (false, true), protocol in (:h1, :h2)
         logger = Test.TestLogger()
@@ -649,10 +739,16 @@ end
     @test router(HT.Request("DELETE", "/users/7")) == "405"
     @test_throws ArgumentError router(HT.Request("GET", "/fail"))
 
-    # A handler copied out of a precompiled image no longer has the address its
-    # function pointers were made for.
+    # A thrown value and an ordinary result can have the same type.
+    failure = ErrorException("route failed")
+    result = HT.Handlers.static_dispatch()(_ -> failure)
+    @test result(HT.Request("GET", "/")) === failure
+    failing = HT.Handlers.static_dispatch()(_ -> throw(failure))
+    @test_throws failure failing(HT.Request("GET", "/"))
+
+    # Precompiled routes have no callable pointers.
     h = HT.Handlers._HandlerFn(_ -> 1)
-    stale = HT.Handlers._HandlerFn(h.handler, h.root, h.root_address + 1, h.handler_ptr, h.empty_ptr, h.bytes_ptr)
+    stale = HT.Handlers._HandlerFn(h.handler, C_NULL, C_NULL)
     @test h(HT.Request("GET", "/")) == 1
     err = try
         stale(HT.Request("GET", "/"))
@@ -662,7 +758,7 @@ end
     end
     @test err isa ArgumentError && occursin("precompilation", err.msg)
 
-    # Such a router answers a listen! stream it matched with 500.
+    # A matched stream reaches the server error path without calling the request handler.
     server = Logging.with_logger(Test.TestLogger()) do
         HT.listen!(router, "127.0.0.1", 0; listenany = true)
     end
@@ -673,6 +769,29 @@ end
         HT.forceclose(server)
         wait(server)
     end
+end
+
+@testset "HTTP static routes keep overlapping calls separate" begin
+    router = HT.Router(HT.Handlers.default404, HT.Handlers.default405, HT.Handlers.static_dispatch())
+    entered = Channel{Nothing}(2)
+    release = Channel{Nothing}(2)
+    HT.register!(router, "GET", "/{id}") do req
+        put!(entered, nothing)
+        take!(release)
+        return HT.getparam(req, "id")
+    end
+    tasks = [Threads.@spawn(router(HT.Request("GET", path))) for path in ("/first", "/second")]
+    for task in tasks
+        Base.bind(entered, task)
+    end
+    try
+        take!(entered)
+        take!(entered)
+    finally
+        put!(release, nothing)
+        put!(release, nothing)
+    end
+    @test fetch.(tasks) == ["first", "second"]
 end
 
 @testset "HTTP router static_dispatch live server" begin

@@ -74,6 +74,28 @@ function _websocket_error_after_frames(frames::Vector{<:W.WsFrame}; maxframesize
     return err::W.WebSocketError
 end
 
+@testset "HTTP.WebSockets maxframesize applies across reads" begin
+    for client in (false, true)
+        ws = W.WebSocket(IOBuffer(), () -> nothing; maxframesize = 5, is_client = client)
+        function feed(opcode, text; fin = true)
+            frame = W.WsFrame(opcode = UInt8(opcode), payload = Vector{UInt8}(text),
+                              fin = fin, masked = !client, masking_key = (0x01, 0x02, 0x03, 0x04))
+            W._process_incoming_data!(ws, W.ws_encode_frame(frame))
+        end
+
+        # The last fragment may exactly fill the message budget.
+        feed(W.WsOpcode.TEXT, "hel"; fin = false)
+        feed(W.WsOpcode.CONTINUATION, "lo")
+        @test W.receive(ws) == "hello"
+
+        # A new message gets a fresh budget. Its fragments arrive in separate reads.
+        feed(W.WsOpcode.TEXT, "hel"; fin = false)
+        @test_throws W.WebSocketProtocolError feed(W.WsOpcode.CONTINUATION, "lo!"; fin = false)
+        @test ws.fragment_payload == Vector{UInt8}("hel")
+        @test !isready(ws)
+    end
+end
+
 @testset "HTTP.WebSockets server frame error branches" begin
     default_limited = W.WebSocket(IOBuffer(), () -> nothing; is_client = false)
     @test default_limited.maxframesize == W.DEFAULT_MAX_FRAME_SIZE
@@ -133,6 +155,43 @@ end
     @test unexpected_data.message.reason == "unexpected new data frame"
 end
 
+@testset "HTTP.WebSockets close wakes when the peer answers its close frame" begin
+    # `close` sends a close frame and gives the peer up to 5 s to answer. It
+    # must wait on the read side closing, not check for it on a timer.
+    transport_closes = Ref(0)
+    ws = W.WebSocket(IOBuffer(), () -> (transport_closes[] += 1; nothing); is_client = false)
+    parked() = lock(() -> !isempty(ws.readclosed_cond.waitq), ws.readclosed_cond)
+    task = Threads.@spawn close(ws)
+    while !istaskdone(task) && !parked()
+        yield()
+    end
+    @test parked()
+    @test ws.writeclosed && !ws.readclosed && transport_closes[] == 0
+    # The peer's answer, as the read loop hands it over.
+    W._process_incoming_frame!(ws, _ws_frame(W.WsOpcode.CLOSE, UInt8[0x03, 0xe8]))
+    @test fetch(task) === nothing
+    @test W.isclosed(ws)
+    @test transport_closes[] == 1
+    @test ws.closebody.code == 1000
+    @test_throws W.WebSocketError W.receive(ws)
+
+    # A second `close` waiting with the first wakes when the first gives up.
+    ws = W.WebSocket(IOBuffer(), () -> nothing; is_client = false)
+    waiting = Threads.@spawn W._wait_read_closed!(ws, typemax(Int64))
+    while !istaskdone(waiting) && !parked()
+        yield()
+    end
+    @test parked()
+    close(ws, W.CloseFrameBody(1006, ""))
+    @test fetch(waiting) === nothing
+    @test W.isclosed(ws)
+
+    # The wait ends at its deadline with the read side still open.
+    ws = W.WebSocket(IOBuffer(), () -> nothing; is_client = false)
+    W._wait_read_closed!(ws, Int64(1))
+    @test !ws.readclosed
+end
+
 @testset "HTTP.WebSockets server listen! over ws" begin
     handler_pool = Channel{Symbol}(1)
     server = W.listen!("127.0.0.1", 0) do ws
@@ -153,6 +212,33 @@ end
         end
     finally
         close(server)
+    end
+end
+
+@testset "HTTP.WebSockets invokelatest = true lets a handler see methods defined after the server starts" begin
+    for invokelatest in (false, true)
+        late = Ref{Any}(nothing)
+        # Server tasks inherit the logger, which keeps the expected handler error out of the test log.
+        server = Logging.with_logger(Logging.NullLogger()) do
+            W.listen!(ws -> W.send(ws, late[](W.receive(ws))), "127.0.0.1", 0; invokelatest)
+        end
+        @test server.invokelatest == invokelatest
+        try
+            # `@eval` defines the function in a newer world than the server task's.
+            late[] = @eval msg -> "late " * msg
+            reply = try
+                W.open(ws -> (W.send(ws, "hi"); W.receive(ws)), "ws://$(W.server_addr(server))/")
+            catch err
+                err
+            end
+            if invokelatest
+                @test reply == "late hi"
+            else
+                @test reply isa W.WebSocketError && reply.message.code == 1011
+            end
+        finally
+            close(server)
+        end
     end
 end
 
@@ -253,6 +339,39 @@ end
     @test length(records) == 2
     @test any(record -> record.kwargs[:exception][1] isa ErrorException, records)
     @test any(record -> record.kwargs[:exception][1] isa HT.ProtocolError, records)
+end
+
+@testset "HTTP.WebSockets server sends no close frame to a client that hung up" begin
+    # The client half-closes without a close frame. The server records that as
+    # 1006, which is never sent; it sent "1002 invalid close status code".
+    for upgrade in (false, true)
+        server = if upgrade
+            HT.listen!("127.0.0.1", 0; listenany = true) do stream
+                W.upgrade(ws -> (for msg in ws; end), stream)
+            end
+        else
+            W.listen!(ws -> (for msg in ws; end), "127.0.0.1", 0)
+        end
+        address = upgrade ? HT.server_addr(server) : W.server_addr(server)
+        sock = NC.connect(ND.HostResolver(), "tcp", address)
+        try
+            key = HT.WebSockets.ws_random_handshake_key()
+            write(sock, Vector{UInt8}(codeunits("GET / HTTP/1.1\r\nHost: $(address)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" *
+                "Sec-WebSocket-Key: $(key)\r\nSec-WebSocket-Version: 13\r\n\r\n")))
+            head = UInt8[]
+            byte = Vector{UInt8}(undef, 1)
+            while !endswith(String(copy(head)), "\r\n\r\n")
+                readbytes!(sock, byte, 1; all = true) == 1 || error("unexpected EOF")
+                append!(head, byte)
+            end
+            @test startswith(String(head), "HTTP/1.1 101 ")
+            NC.closewrite(sock)
+            @test isempty(read(sock))
+        finally
+            NC.close(sock)
+            upgrade ? HT.forceclose(server) : close(server)
+        end
+    end
 end
 
 @testset "HTTP.WebSockets server timeouts bound the handshake and idle reads" begin

@@ -78,8 +78,8 @@ function trim_build_router()
     trim_route!(authed, "GET", "/v1/me", req -> HT.Response(200, ["Content-Type" => "text/plain"], "me=" * (req.context[:user]::String)))
     # Requests under /v1/ that no public route matched go to the authenticated router.
     HT.register!(public, "/v1/**", authed)
-    # A router without middleware in front: a handler error crosses the
-    # function-pointer call and reaches the server, which answers 500.
+    # The outer router has no error middleware. A failing handler must reach
+    # the server's 500 response path.
     outer = HT.Router(HT.Handlers.default404, HT.Handlers.default405, HT.Handlers.static_dispatch())
     HT.register!(outer, "GET", "/crash", _ -> error("crash"))
     HT.register!(outer, "/**", public)

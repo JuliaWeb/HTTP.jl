@@ -426,24 +426,7 @@ end
 # Normalize default_query input into a Vector{Pair{String,String}} stored on the Client.
 function _normalize_default_query(q)::Union{Nothing,Vector{Pair{String,String}}}
     q === nothing && return nothing
-    pairs_out = Pair{String,String}[]
-    if q isa AbstractDict
-        for (k, v) in q
-            push!(pairs_out, string(k) => string(v))
-        end
-    elseif q isa NamedTuple
-        for (k, v) in pairs(q)
-            push!(pairs_out, string(k) => string(v))
-        end
-    else
-        for kv in q
-            if kv isa Pair
-                push!(pairs_out, string(kv.first) => string(kv.second))
-            else
-                throw(ArgumentError("default_query entries must be Pair{String,String}"))
-            end
-        end
-    end
+    pairs_out = _query_params(q)
     isempty(pairs_out) && return nothing
     return pairs_out
 end
@@ -508,6 +491,9 @@ end
     return string("h2|", plan.pool_key)
 end
 
+# Returns a pooled HTTP/2 connection for `plan`, whether this call claimed a
+# stream slot on it, and whether it came from the pool (`false`: dialed here).
+# `fresh` skips the pooled connections and dials a new one.
 function _acquire_h2_conn!(
     client::Client,
     plan::_ProxyPlan,
@@ -517,7 +503,8 @@ function _acquire_h2_conn!(
     server_name::Union{Nothing,String}=nothing;
     allow_h1_alpn::Bool=false,
     auto_protocol::Bool=false,
-)::Tuple{H2Connection,Bool}
+    fresh::Bool=false,
+)::Tuple{H2Connection,Bool,Bool}
     key = _h2_key(plan)
     # Fail fast (and without touching `h2_lock`) when another task cached this
     # origin as HTTP/1.1 after our caller's `_use_h2` check.
@@ -544,6 +531,7 @@ function _acquire_h2_conn!(
         conns = get(() -> H2Connection[], client.h2_conns, key)
         idle_timeout_ns = client.transport.idle_timeout_ns
         now_ns = Int64(time_ns())
+        now_wall_ns = _wall_time_ns()
         i = 1
         while i <= length(conns)
             existing = conns[i]
@@ -551,7 +539,7 @@ function _acquire_h2_conn!(
             # considering them for reuse: a NAT or load balancer may have
             # silently dropped the flow, and the first read on such a
             # connection stalls until the kernel retransmission limit (#1331).
-            if _h2_conn_idle_expired(existing::H2Connection, idle_timeout_ns, now_ns)
+            if _h2_conn_idle_expired(existing::H2Connection, idle_timeout_ns, now_ns, now_wall_ns)
                 deleteat!(conns, i)
                 push!(to_close, existing::H2Connection)
                 continue
@@ -563,12 +551,12 @@ function _acquire_h2_conn!(
                     deleteat!(conns, i)
                     continue
                 end
-            else
+            elseif !fresh
                 # Atomically claim a pending slot so a concurrent acquirer
                 # entering this loop doesn't see the same `existing` as
                 # available before our caller calls `_register_stream!`.
                 if _try_claim_h2_pending_slot!(existing::H2Connection)
-                    return existing::H2Connection, true
+                    return existing::H2Connection, true, true
                 end
                 # Lost the race for the last slot; fall through to evaluate
                 # remaining cached connections (and ultimately open a new one).
@@ -633,13 +621,104 @@ function _acquire_h2_conn!(
         claimed = _try_claim_h2_pending_slot!(conn::H2Connection)
         push!(conns, conn)
         client.h2_conns[key] = conns
-        return conn::H2Connection, claimed
+        return conn::H2Connection, claimed, false
     finally
         unlock(client.h2_lock)
         for culled in to_close
             @try_ignore begin
                 close(culled)
             end
+        end
+    end
+end
+
+"""
+    _h2_pooled_roundtrip_incoming!(client, plan, address, secure, request, server_name, auto_protocol, proxy_config)
+
+Send `request` on a pooled HTTP/2 connection and return the response head.
+
+Try a fresh connection once if a reused connection fails in any of these
+cases, independently of the request retry policy.
+
+- the connection took no stream for it, because it had closed, failed, or
+  stopped taking streams (after a GOAWAY, or after a request on it timed out with
+  no reply), so nothing was sent;
+- the server's GOAWAY says it did not process the stream (RFC 9113 §6.8), and
+  the body can be sent again;
+- the connection closed or was reset before the response head, and the request
+  is idempotent with a body that can be sent again.
+
+If the new connection negotiates HTTP/1 in automatic mode, use the current
+attempt's request for the fallback. A failure on a connection dialed for
+the request propagates.
+"""
+function _h2_pooled_roundtrip_incoming!(
+    client::Client,
+    plan::_ProxyPlan,
+    address::String,
+    secure::Bool,
+    request::Request,
+    server_name::Union{Nothing,String},
+    auto_protocol::Bool,
+    proxy_config::ProxyConfig,
+)::_IncomingResponse
+    # Save the initial body position before reserving a stream slot. A buffered
+    # upload shares its payload with this copy but has a separate cursor.
+    template = _retryable_request_body(request) ? _copy_request(request) : nothing
+    fresh = false
+    while true
+        conn, claimed, reused = try
+            _acquire_h2_conn!(
+                client,
+                plan,
+                address,
+                secure,
+                request,
+                server_name;
+                allow_h1_alpn=auto_protocol,
+                auto_protocol=auto_protocol,
+                fresh=fresh,
+            )
+        catch err
+            auto_protocol && _should_fallback_h2_to_h1(err) || rethrow()
+            # A previous stream may have consumed the original body's cursor.
+            # Fall back with this attempt's request, including its replay body.
+            return _roundtrip_incoming!(
+                client.transport, address, request, secure, server_name, proxy_config,
+            )
+        end
+        try
+            return _h2_roundtrip_incoming!(conn, request; pending_slot_claimed=claimed, pooled=true)
+        catch caught
+            not_opened = caught isa _H2StreamNotOpenedError
+            err = not_opened ? (caught::_H2StreamNotOpenedError).err : caught
+            if reused && not_opened
+                # The request was never sent, so it can go as it is.
+            elseif reused && template !== nothing && _h2_lost_request_error(err, request)
+                request = template::Request
+            else
+                not_opened ? throw(err) : rethrow()
+            end
+            fresh = true
+        end
+    end
+end
+
+# GOAWAY explicitly rejects this stream. A lost connection leaves processing
+# uncertain, so only idempotent methods can be sent again in that case.
+function _h2_lost_request_error(err, request::Request)::Bool
+    err isa H2GoAwayError && return true
+    _retryable_request_method(request.method) || return false
+    current = err
+    while true
+        if current isa ProtocolError
+            cause = (current::ProtocolError).err
+            cause === nothing && return false
+            current = cause::Exception
+        elseif current isa TLSTransportError
+            current = (current::TLSTransportError).cause
+        else
+            return _retryable_reused_conn_error(current)
         end
     end
 end
@@ -870,7 +949,7 @@ function _do_incoming!(
                 _validate_request_start_line!(current_request.method, current_request.target)
                 next_request = _copy_request_for_send(current_request, retry_attempt == 1)
                 next_url = _request_url(current_secure, current_address, current_request.target)
-                next_proxy_plan = _proxy_plan(proxy_config, current_secure, current_address)
+                next_proxy_plan = _proxy_plan(proxy_config, current_secure, current_address, current_server_name)
                 next_use_h2 = next_proxy_plan.mode != _ProxyPlanMode.HTTP_FORWARD &&
                     _use_h2(client, next_proxy_plan, current_secure, protocol)
                 _emit_trace(trace, RequestEvent(next_request, next_url, retry_attempt, redirect_count, next_use_h2 ? :h2 : :h1))
@@ -892,32 +971,16 @@ function _do_incoming!(
                     # A failed request leaves its pooled connection to the other
                     # requests on it; a failed connection is already closed and
                     # leaves the pool on the next acquire.
-                    try
-                        conn, claimed = _acquire_h2_conn!(
-                            client,
-                            proxy_plan,
-                            current_address,
-                            current_secure,
-                            send_request,
-                            current_server_name;
-                            allow_h1_alpn=(protocol == :auto),
-                            auto_protocol=(protocol == :auto),
-                        )
-                        _h2_roundtrip_incoming!(conn, send_request; pending_slot_claimed=claimed, pooled=true)
-                    catch err
-                        if protocol == :auto && _should_fallback_h2_to_h1(err)
-                            _roundtrip_incoming!(
-                                client.transport,
-                                current_address,
-                                send_request,
-                                current_secure,
-                                current_server_name,
-                                proxy_config,
-                            )
-                        else
-                            rethrow(err)
-                        end
-                    end
+                    _h2_pooled_roundtrip_incoming!(
+                        client,
+                        proxy_plan,
+                        current_address,
+                        current_secure,
+                        send_request,
+                        current_server_name,
+                        protocol == :auto,
+                        proxy_config,
+                    )
                 else
                     _roundtrip_incoming!(
                         client.transport,
@@ -1174,7 +1237,9 @@ function do!(
                 normalized_cookies,
                 effective_cookiejar,
             )
-            return _streaming_response(incoming::_IncomingResponse{H2Body})
+            # An HTTP/2 response whose stream already ended when its head was
+            # read (204, HEAD, an empty body) has an `EmptyBody`.
+            return _streaming_response(incoming::Union{_IncomingResponse{H2Body},_IncomingResponse{EmptyBody}})
         elseif protocol === :auto
             incoming = _do_incoming!(
                 nothing,
@@ -1190,7 +1255,7 @@ function do!(
                 normalized_cookies,
                 effective_cookiejar,
             )
-            return _streaming_response(incoming::Union{_IncomingResponse{H1Body},_IncomingResponse{H2Body}})
+            return _streaming_response(incoming::Union{_IncomingResponse{H1Body},_IncomingResponse{H2Body},_IncomingResponse{EmptyBody}})
         end
         throw(ArgumentError("protocol must be :auto, :h1, or :h2"))
     catch err
@@ -1541,7 +1606,7 @@ function _response_content_encoding(headers::Headers, decompress::Union{Nothing,
     decompress === false && return nothing
     encoding = header(headers, "Content-Encoding", nothing)
     encoding === nothing && return nothing
-    normalized = lowercase(strip(encoding))
+    normalized = _ascii_lowercase_string(_strip_ows(encoding))
     if normalized == "gzip" || normalized == "x-gzip"
         return :gzip
     elseif normalized == "deflate" || normalized == "x-deflate"
@@ -2114,30 +2179,17 @@ function _merge_client_default_query(client::Union{Nothing,Client}, query)
     if query === nothing
         return defaults
     end
-    overrides_keys = Set{String}()
-    overrides_pairs = Pair{String,String}[]
-    if query isa AbstractDict
-        for (k, v) in query
-            sk = string(k)
-            push!(overrides_keys, sk)
-            push!(overrides_pairs, sk => string(v))
-        end
-    elseif query isa NamedTuple
-        for (k, v) in pairs(query)
-            sk = string(k)
-            push!(overrides_keys, sk)
-            push!(overrides_pairs, sk => string(v))
-        end
-    elseif query isa AbstractVector
-        for kv in query
-            kv isa Pair || throw(ArgumentError("query entries must be Pair{String,String}"))
-            sk = string(kv.first)
-            push!(overrides_keys, sk)
-            push!(overrides_pairs, sk => string(kv.second))
-        end
-    else
-        return query
+    if query isa AbstractString
+        isempty(query) && return defaults
+        # A name in the query string, compared as written, replaces the default
+        # of that name. Not decoding it keeps a malformed escape from throwing.
+        names = Set{String}(String(first(eachsplit(entry, '='; limit=2))) for entry in eachsplit(query, '&'))
+        kept = Pair{String,String}[kv for kv in defaults if !(kv.first in names)]
+        isempty(kept) && return query
+        return string(_query_string(kept), "&", query)
     end
+    overrides_pairs = _query_params(query)
+    overrides_keys = Set{String}(first(kv) for kv in overrides_pairs)
     merged = Pair{String,String}[]
     for kv in defaults
         kv.first in overrides_keys || push!(merged, kv)
@@ -2371,7 +2423,9 @@ end
 Send an HTTP request and return the [`Response`](@ref), with the whole body in
 `response.body` as a `Vector{UInt8}`.
 
-`url` is a string or `URI`. `headers` is anything [`Headers`](@ref) accepts.
+`url` is a string or `URI`. An IPv4 host must be in dotted-decimal form, such
+as `127.0.0.1`; other numeric hosts, such as `127.1`, `0x7f.1`, or `010.0.0.1`,
+throw an `ArgumentError`. `headers` is anything [`Headers`](@ref) accepts.
 `body` may be a `String`, a byte vector, an `IO`, a `Dict` or `NamedTuple` (sent
 as a URL-encoded form), a [`Form`](@ref), an iterable of string or byte chunks,
 or an [`AbstractBody`](@ref). `headers` and `body` can also be passed as
@@ -2391,8 +2445,9 @@ redirect responses (301, 302, 303, 307, and 308). A timeout throws a
 # Keywords
 
 Request and response:
-- `query`: a `Dict`, `NamedTuple`, vector of pairs, or string to add to the
-  URL's query string.
+- `query`: a `Dict`, `NamedTuple`, `Pair`, vector of pairs, or string to add
+  to the URL's query string. A vector value repeats its name, so
+  `Dict("tag" => ["a", "b"])` adds `tag=a&tag=b`.
 - `basicauth`: credentials as `user => password` or `(user, password)`. An
   `Authorization` header takes precedence; credentials in the URL are used when
   neither is given. In a URL, percent-encode characters such as `/`, `?`, `#`,
@@ -2434,8 +2489,11 @@ Redirects:
   sent there too.
 
 Retries (see the client guide for the default rules):
-- `retry = true`: retry failed attempts. An idempotent request that fails on a
-  reused connection the server already closed is resent either way.
+- `retry = true`: apply the retry policy to failed attempts. Even with
+  `retry = false`, the client can resend a replayable, idempotent request if a
+  reused connection drops before the response. On HTTP/2 it can also resend
+  any request that never opened a stream, or a replayable request the server
+  rejected with `GOAWAY`.
 - `retries = 4`: the most retries after the first attempt.
 - `retry_non_idempotent = false`: also retry methods other than `GET`, `HEAD`,
   `OPTIONS`, `TRACE`, `QUERY`, `PUT`, and `DELETE`.

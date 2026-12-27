@@ -11,8 +11,8 @@ jobs:
   test:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - ${{ github.event_name }}
     runs-on: ${{ matrix.os }}
-    # Keep hangs bounded while allowing the full test suite and all 16 native
-    # trim builds: cold runners can reach the last of them after 25 minutes.
+    # Allow time for the full test suite and all 16 native trim builds. Cold
+    # runners can reach the last build after 25 minutes.
     timeout-minutes: 35
     # Prerelease Julia is informational; don't let it block merges.
     continue-on-error: ${{ matrix.version == 'pre' }}
@@ -36,20 +36,39 @@ jobs:
           - os: macOS-latest
             arch: aarch64
             version: 1
+          # 32-bit Julia, where `Int` is `Int32`.
+          - os: ubuntu-latest
+            arch: x86
+            version: 1
+          - os: windows-latest
+            arch: x86
+            version: 1
     steps:
-      - uses: actions/checkout@v6
-      - uses: julia-actions/setup-julia@v2
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
+      - name: Set up 32-bit Linux
+        if: matrix.os == 'ubuntu-latest' && matrix.arch == 'x86'
+        run: |
+          # The trim tests compile with `gcc -m32`.
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
+          # Julia stops at startup when it tries to load the runner's newer
+          # 32-bit libstdc++ ("Unable to dlopen(cxxpath) in parent!"), so it
+          # uses its own.
+          echo "JULIA_PROBE_LIBSTDCXX=0" >> "$GITHUB_ENV"
+          # Run one trim build to stay within the 32-bit job timeout.
+          echo "HTTP_TRIM_ONLY=http_trim_client_h1_upload.jl" >> "$GITHUB_ENV"
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
       - name: Check buffered upload allocations
         if: matrix.os == 'ubuntu-latest' && matrix.version == '1'
         run: julia --threads=4 --project=. bench/buffered_upload_allocations.jl --check
       - uses: julia-actions/julia-processcoverage@v1
-      - uses: codecov/codecov-action@v5
+      - uses: codecov/codecov-action@v7
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
@@ -59,8 +78,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
-      - uses: julia-actions/setup-julia@v2
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '1'
       - uses: julia-actions/julia-buildpkg@latest

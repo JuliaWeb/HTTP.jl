@@ -84,7 +84,7 @@ end
     advance_buf = Vector{UInt8}(undef, 2)
     @test HT.body_read!(partial_body, advance_buf) == 2
     partial_io = IOBuffer()
-    HT._write_exact_bytes_body!(partial_io, partial_body, 4)
+    HT._write_exact_bytes_body!(partial_io, partial_body, Int64(4))
     @test take!(partial_io) == collect(codeunits("cdef"))
 end
 
@@ -506,6 +506,16 @@ end
     @test _read_all_body_bytes(resp.body) == UInt8[]
 end
 
+@testset "HTTP/1 status codes are exactly three digits" begin
+    for code in ("200", "099", "999")
+        @test HT._read_response(IOBuffer("HTTP/1.1 $code X\r\nContent-Length: 0\r\n\r\n")).status == parse(Int, code)
+    end
+    # 32768 used to parse, and `StatusError(response)` then threw InexactError.
+    for code in ("32768", "2000", "20", "+200", "-1", "2O0", "", " 200", "200\t")
+        @test_throws HT.ParseError HT._read_response(IOBuffer("HTTP/1.1 $code X\r\nContent-Length: 0\r\n\r\n"))
+    end
+end
+
 @testset "HTTP/1 status line reason phrase handling" begin
     response = HT.Response(200, HT.EmptyBody(); content_length = 0)
     io = IOBuffer()
@@ -698,4 +708,131 @@ end
     parsed = HT.read_request(IOBuffer(codeunits(wire)))
     @test parsed.method == "CONNECT"
     @test parsed.host == "origin.example:443"
+end
+
+# What a parsed request says, plus the bytes left after its head.
+function _head_fields(request, rest)
+    return (request.method, request.target, Int(request.proto_major), Int(request.proto_minor),
+        collect(request.headers), request.host, request.content_length, request.close, rest)
+end
+
+@testset "HTTP/1 one-pass request head agrees with the line parser" begin
+    listener = Reseau.TCP.listen(Reseau.TCP.loopback_addr(0))
+    conn = Reseau.TCP.connect(Reseau.TCP.addr(listener))
+    try
+        # The one-pass result, or `nothing` if it leaves the head to the line parser.
+        function scan(bytes)
+            reader = HT._ConnReader(copy(bytes), 1, length(bytes), conn)
+            head = HT._scan_head(reader, 64 * 1024, 1024 * 1024)
+            if head === nothing
+                reader.next == 1 || error("a refused head was consumed")
+                return nothing
+            end
+            return _head_fields(HT._scanned_request(head, HT.EmptyBody()), bytes[head.next:end])
+        end
+        function read_lines(bytes)
+            io = IOBuffer(copy(bytes))
+            request = try
+                HT.read_request(io)
+            catch err
+                err isa Union{HT.ProtocolError,HT.ParseError,EOFError} || rethrow()
+                return nothing
+            end
+            return _head_fields(request, read(io))
+        end
+        heads = [
+            "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            "GET /a?b=c HTTP/1.1\r\nhost: example.com:80\r\nUser-Agent: x\r\naccept: */*\r\n\r\nGET /",
+            "POST /p HTTP/1.1\r\nHost: [::1]:8080\r\nContent-Length: 5\r\nContent-Type: a/b\r\n\r\nhello",
+            "DELETE /d HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, close\r\nX-A: 1\r\nX-B:\t2 \r\n\r\n",
+            "OPTIONS /o HTTP/1.1\r\nHost: a\r\nCookie: a=1\r\nX: 1\r\nCookie: b=2\r\n\r\n",
+            "PUT /t HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "PATCH /l HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx",
+            "HEAD /h HTTP/1.1\r\nHost: a\r\nX-A: 1\r\nx-a: 2\r\n\r\n",
+        ]
+        foreach(1:4) do i
+            @test scan(codeunits(heads[i])) !== nothing
+        end
+        accepted = 0
+        mismatches = String[]
+        function check(bytes)
+            scanned = scan(bytes)
+            scanned === nothing && return
+            accepted += 1
+            scanned == read_lines(bytes) || push!(mismatches, String(copy(bytes)))
+        end
+        for head in heads
+            bytes = collect(codeunits(head))
+            foreach(n -> check(bytes[1:n]), 0:length(bytes))
+            for i in eachindex(bytes)
+                check(deleteat!(copy(bytes), i))
+                for b in b"\0\t\n\r ,:/09aZ\x7f\x80\xff"
+                    changed = copy(bytes)
+                    changed[i] = b
+                    check(changed)
+                    check(insert!(copy(bytes), i, b))
+                end
+            end
+        end
+        @test accepted > 1000
+        @test isempty(mismatches)
+        isempty(mismatches) || @info "one-pass and line parsers disagree" length(mismatches) first(mismatches, 5)
+
+        # More than 8 headers grow the table; more than 64 fall back to the line parser.
+        many_headers(n) = "GET / HTTP/1.1\r\nHost: a\r\n" * join(["X-H$i: $i\r\n" for i in 1:n]) * "\r\n"
+        h12 = codeunits(many_headers(12))
+        @test scan(h12) == read_lines(h12) && scan(h12) !== nothing
+        h64 = codeunits(many_headers(64)) # 65 headers including Host
+        @test scan(h64) === nothing
+
+        # Limits and non-zero buffer offsets (pipelined requests).
+        raw = Vector{UInt8}(codeunits("GET /one HTTP/1.1\r\nHost: a\r\n\r\nPOST /two HTTP/1.1\r\nHost: b\r\nContent-Length: 3\r\n\r\nabc"))
+        first_len = ncodeunits("GET /one HTTP/1.1\r\nHost: a\r\n\r\n")
+        @test HT._scan_head(HT._ConnReader(copy(raw), 1, length(raw), conn), first_len, 1024) !== nothing
+        @test HT._scan_head(HT._ConnReader(copy(raw), 1, length(raw), conn), first_len - 1, 1024) === nothing
+        @test HT._scan_head(HT._ConnReader(copy(raw), 1, length(raw), conn), 1024, first_len - 1) === nothing
+        @test HT._scan_head(HT._ConnReader(copy(raw), 1, length(raw), conn), 0, 1024) === nothing
+        @test HT._scan_head(HT._ConnReader(copy(raw), 1, length(raw), conn), 1024, 0) === nothing
+        pipelined = HT._ConnReader(copy(raw), 1, length(raw), conn)
+        r1 = HT.read_request(pipelined)
+        @test r1.method == "GET" && r1.target == "/one" && r1.host == "a" && r1.body isa HT.EmptyBody
+        @test pipelined.next == first_len + 1
+        r2 = HT.read_request(pipelined)
+        @test r2.method == "POST" && r2.target == "/two" && r2.host == "b" && r2.content_length == 3
+        body_buf = Vector{UInt8}(undef, 3)
+        @test HT.body_read!(r2.body, body_buf) == 3 && String(body_buf) == "abc"
+
+        # Ambiguous framing and invalid heads are refused by `_scan_head` and rejected by `read_request`.
+        for bad in (
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nX: 1\r\nContent-Length: 2\r\n\r\nab",
+            "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: bad host\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: a\r\nX-A: b\rc\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: a\r\nX-A: b\nc\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost : a\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9999999999999999999\r\n\r\n",
+        )
+            bytes = Vector{UInt8}(codeunits(bad))
+            @test scan(bytes) === nothing
+            if !occursin("b\rc", bad)
+                @test_throws Union{HT.ProtocolError,HT.ParseError} HT.read_request(HT._ConnReader(copy(bytes), 1, length(bytes), conn))
+            end
+        end
+
+        # Token bytes that differ only in bit 0x20 (`^` and `~`) stay distinct.
+        caret = Vector{UInt8}(codeunits("GET / HTTP/1.1\r\nHost: a\r\nX-A^B: 1\r\nX-A~B: 2\r\n\r\n"))
+        @test scan(caret) == read_lines(caret) && scan(caret) !== nothing
+    finally
+        close(conn)
+        close(listener)
+    end
+end
+
+@testset "_is_normal_header_field_value matches _normalize_header_field_value" begin
+    for v in ("", "ok", "a\tb", " padded", "padded ", "\tpad", "pad\t", "a\rb", "a\nb", "a\r\nb",
+              "a\0b", "a\x1fb", "a\x7fb", "utf8-\xc3\xa9", String(UInt8[0x80, 0xff]))
+        @test HT._is_normal_header_field_value(v) == (HT._normalize_header_field_value(v) === v)
+    end
 end

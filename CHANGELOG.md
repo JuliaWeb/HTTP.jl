@@ -8,21 +8,377 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `HTTP.Handlers.static_dispatch(middleware)`, router middleware that calls
-  each route's handler through a function pointer compiled for it, so a router
-  compiles under `juliac --trim=safe`. A plain router calls handlers through
-  dynamic dispatch, which a trimmed executable cannot do. ([#1516])
+- `HTTP.Handlers.static_dispatch()` lets a router call its handlers in a native
+  executable built with `juliac --trim=safe`. Use it with `serve!` and register
+  routes when the application starts. ([#1516])
+- `HTTP.Handlers.compression_middleware` compresses responses such as JSON and
+  HTML for clients that accept gzip. It also compresses streamed bodies,
+  including files served by `HTTP.fileserver`, and adjusts cache headers and
+  body lengths. ([#654])
+- `HTTP.serve!` and `HTTP.serve` accept an experimental `event_loop = true`
+  keyword (off by default) for plain TCP servers on Linux x86-64 and ARM64.
+  One task per default worker thread polls sockets and handles small HTTP/1
+  requests directly, handing off waiting, streaming, split, pipelined, upgrade,
+  and HTTP/2 connections to the regular server. ([#1604])
+
+### Changed
+- Registering routes with many different handler types takes less compilation
+  time. Route registration, `getroute` and `getparams` now expose their types
+  to the compiler for trimmed builds. ([#1516])
+- For HTTP/1 requests with a fixed body length of up to 64 KiB, `serve!` reads
+  the body into its final buffer, saving a copy and up to 16 KiB of temporary
+  storage per request. ([#1596])
+- Servers use less CPU and memory per HTTP/1 request. A complete, ordinary
+  request head is read in one pass, small responses are built in one buffer, and
+  a request makes its cancellation storage only when something uses it.
+  ([#1603])
 
 ### Fixed
-- `register!` compiles for each handler type. It received the handler as a
-  plain `Function`, so building the route and applying the router's middleware
-  were dynamically dispatched, and `juliac --trim=safe` rejected every route
-  registration. ([#1516])
-- Registering routes is faster: the route trie code is compiled once instead
-  of once for each handler type. In one application, registering 371 routes
-  took 2.6 s instead of 17.5 s. ([#1516])
-- `getroute` and `getparams` return the documented `String` and
-  `Dict{String,String}` types instead of `Any`. ([#1516])
+- Disabling precompile workloads now also skips HTTP's `localhost` lookup.
+  This avoids starting a resolver thread when building a trimmed application
+  from source with workloads disabled. ([#1598])
+- A response without `Content-Length` or chunking, such as one to an HTTP/1.0
+  request, whose body fails partway now ends with a connection reset instead
+  of a clean close, so the client sees it is incomplete (RFC 9112 §8). ([#1579])
+- When a reused HTTP/2 connection fails, the client tries a fresh connection
+  once even with `retry = false` if the stream never opened or the server
+  rejected it with `GOAWAY`. If the connection drops before a response and the
+  server may have processed the request, only idempotent methods qualify.
+  Once a stream opens, resending requires a replayable body. ([#1590])
+- A `HEAD` response whose handler returns an empty body no longer claims
+  `Content-Length: 0`. The handler's own `Content-Length` header is kept, and
+  without one the response has no `Content-Length` (RFC 9110 §8.6). A handler
+  that returns the full `GET` body still gets that body's length. This applies
+  to `serve!` and `streamhandler`, over HTTP/1 and HTTP/2. ([#1581])
+- An HTTP/1 request with a body no longer waits about 1.3 ms before its
+  response is read. The client polled every millisecond for its upload task to
+  write the request head; it now writes the head itself, and only the body is
+  written by the upload task. A request with `Expect: 100-continue` also sends
+  its body as soon as `100 Continue` arrives, instead of up to a millisecond
+  later. ([#1582])
+- An HTTP/2 request with a timeout (`request_timeout`, `read_idle_timeout`,
+  `response_header_timeout`, or `write_idle_timeout`) no longer waits up to a
+  millisecond extra each time it waits for its response headers, a body chunk,
+  or flow-control credit: a small request took about 1.2 ms instead of 0.1 ms,
+  and a 1 MiB transfer 20 to 40 ms instead of 2 to 4 ms. These waits polled every
+  millisecond and now wake as soon as the data arrives. The same holds for an
+  HTTP/2 server's response writes with `write_timeout`, and for an HTTP/1
+  request with a timeout that waits for a connection at `max_conns_per_host`.
+  ([#1588])
+- An HTTP/2 request that starts at the moment its connection closes after the
+  server stops sending no longer waits forever for a response. The request could
+  open its stream after the connection had checked that all streams were done
+  and before it was marked closed, so nothing ever ended that stream. Such a
+  request now fails at once with `HTTP/2 connection is closed`. ([#1588])
+- The HTTP/2 client checks response DATA against the stream receive window it
+  advertised. It failed a stream only once more than 256 KiB of the body sat
+  unread, so a server that overran the window (65535 bytes by default) by less
+  was accepted, and whether an overrun was caught depended on how fast the body
+  was read. DATA padding counts against the window too (RFC 9113 §6.9.1), and a
+  stream buffers at most its window. ([#1589])
+- An HTTP/2 request whose timeout passes while it waits to write its headers or
+  a body chunk no longer closes the connection under every other request on
+  it. The write failed at once, and the client treated that like a frame cut
+  short; other responses failed with `HTTP/2 write failed (caused by: i/o
+  timeout)` or `HTTP/2 connection is closed`. Now only the late request fails,
+  with its timeout, and send window it reserved goes back. ([#1591])
+- Closing a WebSocket no longer takes about 50 ms when the peer answers the
+  close frame at once. `close` checked for the answer every 50 ms; it now wakes
+  as soon as the answer arrives, and still gives up after 5 s. This applies to
+  clients and to server handlers. ([#1593])
+- `cancel!` ends an HTTP/1 request that is waiting for a connection at
+  `max_conns_per_host` at once, with its `CanceledError`. Before, the request
+  kept waiting until a connection freed up or its deadline passed. ([#1592])
+
+## [v2.17.1] - 2026-12-01
+
+### Fixed
+- The warning for a proxy environment variable that does not parse passes the
+  parse error as `exception` instead of printing it into the message, so a
+  `--trim=safe` program that compiles log records in passes the verifier.
+  Loggers show the error as before. ([#1580])
+
+## [v2.17.0] - 2026-12-01
+
+### Added
+- `WebSockets.listen!`, `WebSockets.serve!`, `WebSockets.listen`, and
+  `WebSockets.Server` take `invokelatest = true`, as the HTTP server functions
+  do since 2.16.0, so a WebSocket handler sees methods defined after the server
+  starts. ([#1515])
+
+### Fixed
+- A stream handler, from `listen!` or `streamhandler`, sees the request's
+  trailers in `req.trailers` once it has read the body. They stayed empty for
+  trailers after a chunked HTTP/1 body and for HTTP/2 request trailers, while
+  `serve!` handlers saw them. ([#1575])
+- A client that connects and closes without sending a byte, such as a TCP
+  health check, no longer gets `400 Bad Request`; the server closes the
+  connection without a response, as it does for an idle kept-alive one.
+  ([#1576])
+- An HTTP/2 request whose stream the client resets before the handler reads
+  its body is no longer handled as a complete request with an empty body.
+  `serve!` does not call the handler, and a stream handler's read throws, as
+  it does when the reset arrives later. ([#1577])
+- A `HEAD` request over HTTP/2 to a `streamhandler` server no longer logs
+  `server handler error` or resets the stream after its head; the missing
+  body was checked against the response's `Content-Length`. ([#1578])
+- A pooled connection that sat idle while the machine was suspended or asleep,
+  such as a suspended Fly.io Machine, is no longer reused as if it were fresh.
+  Idle time was measured only by the monotonic clock, which stops during a
+  suspend on Linux, so after a long suspend a dead connection could pass the
+  `idle_timeout_ns` check and a request sent on it waited for its read
+  timeout. Idle time now counts the wall clock too. ([#1583])
+
+## [v2.16.0] - 2026-11-13
+
+### Added
+- `serve!`, `serve`, `listen!`, `listen`, and `Server` take
+  `invokelatest = true`, which calls the handler through `Base.invokelatest`
+  as HTTP.jl 1.x did, so the handler sees methods defined after the server
+  starts. Without it, a route registered on a running `Router` gets `500
+  Internal Server Error`, and a handler edited with Revise keeps running its
+  old code. ([#1515])
+
+## [v2.15.3] - 2026-11-12
+
+### Fixed
+- A part with no headers in a `multipart/mixed` body, such as a plain value
+  in `HTTP.Form(parts; type=:mixed)` or `HTTP.Batch`, is written as RFC 2046
+  requires: its delimiter line, one blank line, then its body. HTTP.jl wrote
+  an extra blank line, so other parsers, such as Python's `email`, read the
+  body with an extra CRLF at its start. `HTTP.parse_multipart` and
+  `HTTP.parse_multipart_mixed` now read a part with no headers. They threw on
+  one, or read a blank line in its body as the end of its headers. A part
+  that HTTP.jl 2.5 to 2.15 wrote this way is read with the extra CRLF at the
+  start of its body, as other parsers read it. ([#1565])
+- A nested vector in `query`, such as `query=Dict("a" => ["x", ["y", "z"]])`,
+  is sent as one parameter per element, `?a=x&a=y&a=z`, as in HTTP.jl 1.x. It
+  was sent as the text of the inner vector. Form bodies and a `Client`'s
+  `default_query` already flattened it. `query` also accepts any collection of
+  pairs, such as a tuple of pairs. ([#1567])
+
+## [v2.15.2] - 2026-11-11
+
+### Fixed
+- A byte-vector value in a multipart `Form`, such as
+  `HTTP.Form(Dict("file" => read(path)))`, is sent as its bytes again, as in
+  HTTP.jl 1.x. It was sent as the text `UInt8[0x89, 0x50, ...]`. Other
+  non-`IO` values are still sent as `string(value)`. ([#1564])
+
+## [v2.15.1] - 2026-11-11
+
+### Fixed
+- A vector value in `query` is sent as one parameter per element, as in
+  HTTP.jl 1.x, so `query=Dict("a" => [10, 20])` sends `?a=10&a=20` instead of
+  `?a=%5B10%2C%2020%5D`. An empty vector sends no parameter. `query` also
+  accepts a `NamedTuple`, as documented, and a `Pair`. ([#1559])
+- A vector value in a form body (a `Dict` or `NamedTuple` body) or in a
+  `Client`'s `default_query` is sent as one parameter per element again, as in
+  HTTP.jl 1.x, so `body=Dict("a" => [1, 2])` sends `a=1&a=2` instead of
+  `a=%5B1%2C+2%5D`. A per-call `query` that a client merges with its
+  `default_query` is read the same way, and can also be a `Pair` or a vector
+  of 2-tuples. ([#1559])
+- A per-call `query` string no longer drops a `Client`'s `default_query`. The
+  defaults whose names the string does not use are sent before it. ([#1561])
+- HTTP.jl loads and runs on 32-bit Julia. Precompiling it threw
+  `InexactError: convert(Int32, 0xffffffff)`, and every chunked HTTP/1 request
+  or response body threw `MethodError`. On 32-bit Julia, a peer's HTTP/2
+  SETTINGS limit of 2^31 or more, `sniff` on some data whose first byte is 0x80
+  or more, and a websocket frame of 2^31 bytes or more also threw
+  `InexactError`, and an HPACK integer past the decoder's limit could wrap to a
+  small value. CI now tests on 32-bit Julia. ([#1558])
+
+## [v2.15.0] - 2026-11-05
+
+### Added
+- `HTTP.precompile_server(F)` compiles a server's connection handling for
+  handler type `F`, over HTTP/1.1 and HTTP/2, without running anything. A
+  package that calls it in its precompile workload keeps that code in its
+  package image, so a new process's first request compiles nothing on Julia
+  1.13 and only a task wrapper, about 10 ms, on Julia 1.10 and 1.12. In a
+  benchmark with a fresh Julia 1.13 process, a server's first request
+  took more than a second without it and under 0.2 s with it. ([#1553])
+
+### Fixed
+- An HTTP/2 server now cancels a request's `RequestContext` when the
+  request's stream is reset, as when the client cancels it, or when the
+  connection closes, so a handler can check `HTTP.canceled` to stop work no
+  client will receive. A handler behind `HTTP.Handlers.handlertimeout` sees
+  that cancellation too. An HTTP/1 server still learns that a client has gone
+  only when a write fails. Only the first `HTTP.cancel!` of a context takes
+  effect, so a handler that cancels its own context keeps its message when the
+  client then resets the stream. `HTTP.cancel!` now compiles under
+  `juliac --trim=safe`. ([#1549])
+
+## [v2.14.2] - 2026-11-01
+
+### Changed
+- An HTTP/1 response whose body is a `String` or byte vector of at most
+  4 KiB is now written in one transport write with its head instead of two,
+  from both the server and `HTTP.write_response!`. The server reuses a
+  per-connection buffer for this, so a response allocates no more than
+  before. In a loopback benchmark with 1 KiB responses, a server handled
+  about 20% more requests per second with 20% less CPU per request. ([#1547])
+
+## [v2.14.1] - 2026-10-30
+
+### Fixed
+- A server built from `HTTP.streamhandler` and `listen!` now compiles under
+  `juliac --trim=safe`. The adapter's handler, request body, and response
+  types were dynamic, and `peeraddr` returned the abstract `SocketAddr`; it
+  now returns `Reseau.TCP.SocketAddrV4` or `SocketAddrV6`. ([#1522])
+- `HTTP.WebSockets.open` now compiles under `juliac --trim=safe`. The
+  handshake response had one of four body types, the handshake request was
+  written with a keyword call whose values had `Union` types, and callbacks
+  that were only passed along were not specialized. ([#1522])
+
+## [v2.14.0] - 2026-10-30
+
+### Changed
+- `Router` percent-decodes each segment of the request path, and of each
+  route, before matching, so `/%61dmin` takes the route `/admin`, and a
+  variable pattern such as `{id:[0-9]+}` is matched against the decoded
+  segment. `getparam` and `getparams` still return the segment as sent. An
+  encoded slash (`%2F`) stays inside its segment. `fileserver` and `servefile`
+  now split the path before decoding it, so a path with `%2F` gets `400`
+  instead of `%2F` acting as a separator; so does a name that ends in a dot or
+  space, which Windows drops (`/admin./x` would open `admin/x`). Routes
+  compared the raw text while `fileserver` read the decoded path, so a route
+  that guarded `/admin/**` did not cover other spellings of the same files.
+  ([#1538])
+- A URL host that ends in a number must be a dotted-decimal IPv4 address, such
+  as `127.0.0.1`. Other forms, such as `127.1`, `0x7f.1`, `2130706433`, `0`,
+  or `010.0.0.1`, now throw an `ArgumentError`, also as a redirect `Location`.
+  The system resolver read them as IPv4 addresses, differently on each
+  platform (macOS reads `010.0.0.1` as `10.0.0.1`, glibc as `8.0.0.1`), while
+  URL parsers such as URIs.jl read a host name (RFC 3986 §7.4). ([#1537])
+
+## [v2.13.5] - 2026-10-29
+
+### Fixed
+- The HTTP/2 server now counts the streams it resets because of a client's
+  frames, such as a body that contradicts its `Content-Length`, toward the same
+  limit as RST_STREAM frames sent by the client, and sends
+  GOAWAY(ENHANCE_YOUR_CALM) past it. Before, a client could make it reset
+  streams on one connection without limit (CVE-2025-8671). ([#1544])
+- With `read_header_timeout` set, the HTTP/2 server now applies it to a whole
+  header block, from its HEADERS frame to the CONTINUATION frame that ends it,
+  as the HTTP/1 server does for a request head. It restarted the timeout for
+  each CONTINUATION frame, so a client sending them slowly could keep a block
+  open far longer: with a 1 s timeout, a block that took 3.3 s was accepted.
+  ([#1543])
+- The HTTP/2 server now ends the connection with PROTOCOL_ERROR when a client
+  sends RST_STREAM or WINDOW_UPDATE for a stream it never opened, or any
+  PUSH_PROMISE (RFC 9113 §5.1, §6.4, §8.4); it ignored these frames. A
+  WINDOW_UPDATE that takes a stream's send window over 2^31 - 1 now resets
+  only that stream with FLOW_CONTROL_ERROR instead of closing the connection.
+  The other flow-control violations close the connection with
+  FLOW_CONTROL_ERROR instead of PROTOCOL_ERROR, and DATA on a stream the client
+  already ended is reset with STREAM_CLOSED instead of PROTOCOL_ERROR.
+  ([#1542])
+
+## [v2.13.4] - 2026-10-29
+
+### Changed
+- HTTP/2 downloads no longer allocate per DATA frame: the client reads each
+  payload into one buffer per connection before copying it into its stream,
+  encodes WINDOW_UPDATE frames into a reused buffer, and the server reuses one
+  buffer for each response body's DATA frames. A 16 MiB download into a
+  `response_stream` allocated 16.3 MiB in the client, and 37 MiB with an
+  HTTP.jl server in the same process; it now allocates 0.2 MiB and 0.3 MiB.
+  ([#1527])
+
+### Fixed
+- The error for a URL without `http://` or `https://`, such as
+  `//user:secret@host/`, and the trace URL for that request no longer include
+  the URL's user name and password. ([#1539])
+- A URL whose port is followed by another `:`, such as `http://host:8080:/`,
+  now throws an `ArgumentError`; it was read as `host:8080`, while URIs.jl
+  rejects it and Go reads the host as `host:8080` with the default port.
+  ([#1540])
+
+## [v2.13.3] - 2026-10-29
+
+### Fixed
+- After an HTTP/2 connection error, the server half-closes the connection and
+  drains the client's input (for up to 500 ms) before closing it. Closing at
+  once reset the connection, and clients often lost the GOAWAY and its error
+  code. ([#1532])
+- An HTTP/2 client that advertises a small `SETTINGS_MAX_HEADER_LIST_SIZE`
+  no longer makes the server log an error for each response head over it; the
+  stream is reset as before. A `listen!` handler's head over the limit is now
+  reset the same way, instead of logged and answered with 500, and a refused
+  buffered response no longer keeps up to 16 KiB of the connection's send
+  window, which after a few such responses stalled every later one. ([#1531])
+- A WebSocket server no longer answers a client that hung up without a close
+  frame, or a read idle timeout, with the close frame
+  `1002 invalid close status code`. Close code 1006 is never sent: `close`
+  with it now closes the connection without a frame. ([#1533])
+- A request whose `server_name` is pinned (`do!` or `roundtrip!` with
+  `server_name`) no longer reuses an idle TLS connection to the same address
+  that was verified for a different server name. The pinned name is now part
+  of the connection pool key, so it is always checked against the server's
+  certificate. ([#1534])
+- With a `Transport` whose `tls_config` sets `server_name`, HTTP/2
+  connections (`protocol = :h2`, or `:auto` when the server offers h2) now
+  verify the server's certificate against that name, as HTTP/1 connections
+  do. They checked the request's host instead, so a certificate valid only
+  for the dialed host was accepted. ([#1535])
+
+## [v2.13.2] - 2026-10-29
+
+### Fixed
+- permessage-deflate decompression (WebSockets with `compress = true`)
+  stopped responding on a message whose DEFLATE data ends with a final block,
+  as in the RFC 7692 §7.2.3.4 example: it looped without end. Such messages
+  now decompress, and later messages keep the sliding window. ([#1529])
+- A response status code must be three digits, in HTTP/1 status lines and
+  the HTTP/2 `:status` field. Codes such as `+200` or `40000` were accepted,
+  and with `status_exception = true` a code of 32768 or more threw
+  `InexactError` instead of `StatusError`. ([#1523])
+- A response with a `Set-Cookie` value that holds no cookie, such as `;`,
+  made the request throw `BoundsError` while storing cookies. Such values
+  are now ignored, and so is a value with no name before its first `;`
+  (RFC 6265 §5.2). ([#1525])
+- The multipart parsers throw their usual error for a body with an empty or
+  very short part; they threw `MethodError`. ([#1526])
+- Header text that is not valid UTF-8, which peers may send as bytes
+  0x80-0xFF, no longer throws `InvalidCharError`. A server request with such
+  an `Expect` header got no response at all (it now gets 417), and requests
+  threw on such a `Content-Encoding`, `Set-Cookie`, `Keep-Alive`, or
+  `Retry-After` in the response. `Range` and `If-*` handling in
+  `servefile`/`servecontent`, multipart `Content-Type` parsing, the WebSocket
+  handshake checks, SSE `retry:` fields, redirect host comparison, and
+  showing a response with such a reason phrase threw the same way. Header
+  values are now trimmed of SP and HTAB only, so a value padded with other
+  whitespace, such as a no-break space, keeps it. ([#1524])
+
+## [v2.13.1] - 2026-10-27
+
+### Fixed
+- `HTTP.get!` and the other `do!` methods return an HTTP/2 response whose
+  stream had already ended when its head was read, such as a 204. They threw
+  a `TypeError` with `protocol = :h2`, and with `:auto` when HTTP/2 was
+  negotiated. ([#1520])
+
+## [v2.13.0] - 2026-10-27
+
+### Changed
+- The multipart parsers (`parse_multipart_form`, `parse_multipart`,
+  `parse_multipart_mixed`) take `max_parts`, 1000 by default as in Go's
+  `mime/multipart`, and throw for a body with more parts; `max_parts = 0`
+  removes the limit. Without a limit a 50 MB body of tiny parts allocated
+  820 MB while parsing. ([#1453])
+
+### Fixed
+- Parsing a large multipart body no longer holds up garbage collection on
+  other threads. The boundary scans allocate nothing, so a collection
+  another thread requested waited for the whole scan, about 50 ms for a
+  64 MiB upload, with every other thread stopped. The scans now reach a GC
+  safepoint every 64 KiB. ([#1506])
+- A `listen!` stream handler that reads the request body (`readbytes!`,
+  `read`) now compiles under `juliac --trim=safe`. Reading an HTTP/1
+  request body was a dynamic call, so a trimmed server could not build. ([#1512])
 
 ## [v2.12.3] - 2026-10-23
 
@@ -1241,7 +1597,23 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
   `HTTP.request` and friends ([#619]).
 
 
-[Unreleased]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.12.3...HEAD
+[Unreleased]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.17.1...HEAD
+[v2.17.1]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.17.0...v2.17.1
+[v2.17.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.16.0...v2.17.0
+[v2.16.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.15.3...v2.16.0
+[v2.15.3]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.15.2...v2.15.3
+[v2.15.2]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.15.1...v2.15.2
+[v2.15.1]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.15.0...v2.15.1
+[v2.15.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.14.2...v2.15.0
+[v2.14.2]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.14.1...v2.14.2
+[v2.14.1]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.14.0...v2.14.1
+[v2.14.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.13.5...v2.14.0
+[v2.13.5]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.13.4...v2.13.5
+[v2.13.4]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.13.3...v2.13.4
+[v2.13.3]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.13.2...v2.13.3
+[v2.13.2]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.13.1...v2.13.2
+[v2.13.1]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.13.0...v2.13.1
+[v2.13.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.12.3...v2.13.0
 [v2.12.3]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.12.2...v2.12.3
 [v2.12.2]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.12.1...v2.12.2
 [v2.12.1]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.12.0...v2.12.1
@@ -1338,6 +1710,7 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#640]: https://github.com/JuliaWeb/HTTP.jl/issues/640
 [#647]: https://github.com/JuliaWeb/HTTP.jl/issues/647
 [#648]: https://github.com/JuliaWeb/HTTP.jl/issues/648
+[#654]: https://github.com/JuliaWeb/HTTP.jl/issues/654
 [#666]: https://github.com/JuliaWeb/HTTP.jl/issues/666
 [#674]: https://github.com/JuliaWeb/HTTP.jl/issues/674
 [#675]: https://github.com/JuliaWeb/HTTP.jl/issues/675
@@ -1543,6 +1916,7 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1449]: https://github.com/JuliaWeb/HTTP.jl/issues/1449
 [#1451]: https://github.com/JuliaWeb/HTTP.jl/issues/1451
 [#1452]: https://github.com/JuliaWeb/HTTP.jl/issues/1452
+[#1453]: https://github.com/JuliaWeb/HTTP.jl/issues/1453
 [#1454]: https://github.com/JuliaWeb/HTTP.jl/issues/1454
 [#1455]: https://github.com/JuliaWeb/HTTP.jl/issues/1455
 [#1456]: https://github.com/JuliaWeb/HTTP.jl/issues/1456
@@ -1586,6 +1960,57 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1498]: https://github.com/JuliaWeb/HTTP.jl/issues/1498
 [#1500]: https://github.com/JuliaWeb/HTTP.jl/issues/1500
 [#1501]: https://github.com/JuliaWeb/HTTP.jl/issues/1501
+[#1506]: https://github.com/JuliaWeb/HTTP.jl/issues/1506
 [#1508]: https://github.com/JuliaWeb/HTTP.jl/issues/1508
 [#1511]: https://github.com/JuliaWeb/HTTP.jl/issues/1511
+[#1512]: https://github.com/JuliaWeb/HTTP.jl/issues/1512
+[#1520]: https://github.com/JuliaWeb/HTTP.jl/issues/1520
+[#1523]: https://github.com/JuliaWeb/HTTP.jl/issues/1523
+[#1525]: https://github.com/JuliaWeb/HTTP.jl/issues/1525
+[#1526]: https://github.com/JuliaWeb/HTTP.jl/issues/1526
+[#1529]: https://github.com/JuliaWeb/HTTP.jl/issues/1529
+[#1524]: https://github.com/JuliaWeb/HTTP.jl/issues/1524
+[#1532]: https://github.com/JuliaWeb/HTTP.jl/issues/1532
+[#1531]: https://github.com/JuliaWeb/HTTP.jl/issues/1531
+[#1533]: https://github.com/JuliaWeb/HTTP.jl/issues/1533
+[#1534]: https://github.com/JuliaWeb/HTTP.jl/issues/1534
+[#1535]: https://github.com/JuliaWeb/HTTP.jl/issues/1535
+[#1527]: https://github.com/JuliaWeb/HTTP.jl/issues/1527
+[#1537]: https://github.com/JuliaWeb/HTTP.jl/issues/1537
+[#1538]: https://github.com/JuliaWeb/HTTP.jl/issues/1538
+[#1539]: https://github.com/JuliaWeb/HTTP.jl/issues/1539
+[#1540]: https://github.com/JuliaWeb/HTTP.jl/issues/1540
+[#1542]: https://github.com/JuliaWeb/HTTP.jl/issues/1542
+[#1543]: https://github.com/JuliaWeb/HTTP.jl/issues/1543
+[#1544]: https://github.com/JuliaWeb/HTTP.jl/issues/1544
+[#1522]: https://github.com/JuliaWeb/HTTP.jl/issues/1522
+[#1547]: https://github.com/JuliaWeb/HTTP.jl/issues/1547
+[#1549]: https://github.com/JuliaWeb/HTTP.jl/issues/1549
+[#1553]: https://github.com/JuliaWeb/HTTP.jl/issues/1553
+[#1559]: https://github.com/JuliaWeb/HTTP.jl/issues/1559
+[#1561]: https://github.com/JuliaWeb/HTTP.jl/issues/1561
+[#1558]: https://github.com/JuliaWeb/HTTP.jl/issues/1558
+[#1564]: https://github.com/JuliaWeb/HTTP.jl/issues/1564
+[#1565]: https://github.com/JuliaWeb/HTTP.jl/issues/1565
+[#1567]: https://github.com/JuliaWeb/HTTP.jl/issues/1567
+[#1515]: https://github.com/JuliaWeb/HTTP.jl/issues/1515
+[#1575]: https://github.com/JuliaWeb/HTTP.jl/issues/1575
+[#1576]: https://github.com/JuliaWeb/HTTP.jl/issues/1576
+[#1577]: https://github.com/JuliaWeb/HTTP.jl/issues/1577
+[#1578]: https://github.com/JuliaWeb/HTTP.jl/issues/1578
+[#1579]: https://github.com/JuliaWeb/HTTP.jl/issues/1579
+[#1580]: https://github.com/JuliaWeb/HTTP.jl/issues/1580
+[#1581]: https://github.com/JuliaWeb/HTTP.jl/issues/1581
+[#1582]: https://github.com/JuliaWeb/HTTP.jl/issues/1582
+[#1583]: https://github.com/JuliaWeb/HTTP.jl/issues/1583
+[#1588]: https://github.com/JuliaWeb/HTTP.jl/issues/1588
+[#1590]: https://github.com/JuliaWeb/HTTP.jl/issues/1590
+[#1589]: https://github.com/JuliaWeb/HTTP.jl/issues/1589
+[#1591]: https://github.com/JuliaWeb/HTTP.jl/issues/1591
+[#1593]: https://github.com/JuliaWeb/HTTP.jl/issues/1593
+[#1592]: https://github.com/JuliaWeb/HTTP.jl/issues/1592
+[#1603]: https://github.com/JuliaWeb/HTTP.jl/issues/1603
+[#1604]: https://github.com/JuliaWeb/HTTP.jl/issues/1604
+[#1596]: https://github.com/JuliaWeb/HTTP.jl/issues/1596
+[#1598]: https://github.com/JuliaWeb/HTTP.jl/issues/1598
 [#1516]: https://github.com/JuliaWeb/HTTP.jl/issues/1516

@@ -66,7 +66,7 @@ function _write_server_stream_bytes!(stream::Stream, bytes::AbstractVector{UInt8
         return nothing
     end
     try
-        _set_write_deadline!(stream.server, stream.tracked.conn)
+        _set_write_deadline!(stream.server::Server, stream.tracked.conn)
         total = 0
         while total < length(data)
             chunk = total == 0 ? data : data[(total+1):end]
@@ -88,20 +88,21 @@ function _write_server_stream_bytes!(stream::Stream, bytes::AbstractVector{UInt8
     return nothing
 end
 
-# Only the body is suppressed: a HEAD response sends the Content-Length a GET
-# would get (RFC 9110 §9.3.2), as `serve!` does, and a 304 keeps an explicitly
-# provided one. 1xx and 204 responses send none.
+# Only the body is suppressed: a HEAD response gets the Content-Length that
+# `serve!` sends for HEAD, and a 304 keeps an explicitly provided one. 1xx and
+# 204 responses send none.
 function _suppressed_body_content_length!(headers::Headers, response::Response)::Nothing
     if _body_allowed_for_status(response.status)
-        response.content_length >= 0 && setheader(headers, "Content-Length", string(response.content_length))
+        _set_head_response_content_length!(headers, response)
     else
         _content_length_allowed_for_status(response.status) || removeheader(headers, "Content-Length")
     end
     return nothing
 end
 
-# Writes a header block on a live HTTP/2 server stream. A failed write comes from
-# the client or the connection; a field the peer's limit refuses is the handler's.
+# Writes a header block on a live HTTP/2 server stream. A failed write, or a
+# block over the client's header list limit, comes from the client or the
+# connection; any other error, such as an invalid field, is the handler's.
 function _write_h2_stream_header_fields!(stream::Stream, header_fields::Vector{HeaderField}, end_stream::Bool)::Nothing
     try
         _write_h2_header_fields!(
@@ -114,7 +115,7 @@ function _write_h2_stream_header_fields!(stream::Stream, header_fields::Vector{H
             _server_write_deadline_ns(stream.server::Server),
         )
     catch err
-        _is_h2_transport_error(err) && (stream.io_error = err)
+        (_is_h2_transport_error(err) || _is_h2_peer_header_list_error(err)) && (stream.io_error = err)
         rethrow()
     end
     return nothing
@@ -380,9 +381,6 @@ function _server_startwrite!(stream::Stream)::Nothing
     return nothing
 end
 
-# A fixed-length HTTP/1 body up to this size is sent in one write with its head.
-const _FIXED_BODY_COALESCE_BYTES = 4096
-
 function _write_buffered_fixed_head!(stream::Stream)::Nothing
     body_bytes = take!(stream.request_buffer)
     # Bound the extra copy: large buffered bodies keep separate writes.
@@ -445,7 +443,8 @@ function _server_closewrite(stream::Stream)::Nothing
         return nothing
     end
     if _server_stream_live_h2(stream)
-        if stream.response.content_length >= 0 && stream.written_bytes != stream.response.content_length
+        # A HEAD, 1xx, 204, or 304 response sends no body, whatever its length.
+        if !stream.ignore_writes && stream.response.content_length >= 0 && stream.written_bytes != stream.response.content_length
             throw(ProtocolError("response body bytes did not match Content-Length", _PROTOCOL_ERROR_RESPONSE_LENGTH))
         end
         if !isempty(stream.response.trailers)
@@ -508,7 +507,7 @@ function _server_close(stream::Stream)::Nothing
 end
 
 """
-    peeraddr(stream::Stream) -> Union{Nothing, Reseau.TCP.SocketAddr}
+    peeraddr(stream::Stream) -> Union{Nothing, Reseau.TCP.SocketAddrV4, Reseau.TCP.SocketAddrV6}
 
 Return the client's address for a server `stream`, or `nothing` when it is not
 known. `string(addr)` gives `"ip:port"`; `addr.ip` is a tuple of the address
@@ -534,8 +533,16 @@ end
     return stream.h2_conn
 end
 
-@inline _conn_remote_addr(conn::TCP.Conn) = TCP.remote_addr(conn)
-@inline _conn_remote_addr(conn::TLS.Conn) = TLS.remote_addr(conn)
+@inline _conn_remote_addr(conn::TCP.Conn) = _ip_addr(TCP.remote_addr(conn))
+@inline _conn_remote_addr(conn::TLS.Conn) = _ip_addr(TLS.remote_addr(conn))
+
+# A TCP endpoint is IPv4 or IPv6. Reseau declares the abstract `SocketAddr`;
+# narrowing to the two concrete types lets callers format it statically.
+@inline function _ip_addr(@nospecialize(addr))
+    addr isa TCP.SocketAddrV4 && return addr
+    addr isa TCP.SocketAddrV6 && return addr
+    return nothing
+end
 
 function _write_response_body_to_stream!(stream::Stream, body)::Nothing
     body === nothing && return nothing
@@ -595,30 +602,44 @@ struct _StreamHandlerAdapter{F}
     max_body_bytes::Int64
 end
 
-function _buffered_stream_request(stream::Stream, max_body_bytes::Int64)::Request
+function (adapter::_StreamHandlerAdapter)(stream::Stream)
     request = startread(stream)
-    body_bytes = _server_read(stream, max_body_bytes)
-    body = isempty(body_bytes) ? EmptyBody() : BytesBody(body_bytes)
-    return Request(
+    body_bytes = _server_read(stream, adapter.max_body_bytes)
+    # One call per request body type: the handler's response types are then
+    # handled once per body type rather than as a product of two unions.
+    if isempty(body_bytes)
+        _serve_buffered!(adapter, stream, _buffered_request(request, EmptyBody(), Int64(0)))
+    else
+        body = BytesBody(body_bytes)
+        _serve_buffered!(adapter, stream, _buffered_request(request, body, Int64(length(body_bytes))))
+    end
+    return nothing
+end
+
+function _buffered_request(request::Request, body::B, content_length::Int64)::Request{B} where {B<:AbstractBody}
+    return _request_nocopy(
         request.method,
-        request.target;
-        headers=request.headers,
-        trailers=request.trailers,
-        body=body,
-        host=request.host,
-        content_length=length(body_bytes),
-        proto_major=Int(request.proto_major),
-        proto_minor=Int(request.proto_minor),
-        close=request.close,
-        context=get_request_context(request),
+        request.target,
+        copy(request.headers),
+        copy(request.trailers),
+        body,
+        request.host,
+        content_length,
+        request.proto_major,
+        request.proto_minor,
+        request.close,
+        get_request_context(request),
     )
 end
 
-function (adapter::_StreamHandlerAdapter)(stream::Stream)
-    req = _buffered_stream_request(stream, adapter.max_body_bytes)
+function _serve_buffered!(adapter::_StreamHandlerAdapter, stream::Stream, req::Request)
     resp = adapter.handler(req)
     resp isa Response || throw(ProtocolError("streamhandler request handler must return HTTP.Response"))
-    response = resp::Response
+    # A separate call per response type, when the handler returns several.
+    return _write_buffered_response!(stream, req, resp)
+end
+
+function _write_buffered_response!(stream::Stream, req::Request, response::Response)
     # Writing updates the stream's response, and a handler may reuse one `Response`.
     stream.response = _response_nocopy_exact(
         response.status,
@@ -650,7 +671,7 @@ body larger than `max_body_bytes` gets `413 Content Too Large`, as with
 [`serve!`](@ref); `0` means no limit. A response body that is not in memory,
 such as a file from `fileserver`, is streamed.
 """
-function streamhandler(handler; max_body_bytes::Integer=_SERVER_DEFAULT_MAX_BODY_BYTES)
+function streamhandler(handler::F; max_body_bytes::Integer=_SERVER_DEFAULT_MAX_BODY_BYTES) where {F}
     max_body_bytes >= 0 || throw(ArgumentError("max_body_bytes must be >= 0"))
     return _StreamHandlerAdapter(handler, Int64(max_body_bytes))
 end

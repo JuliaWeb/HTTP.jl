@@ -156,10 +156,28 @@ mutable struct Conn
     reused::Bool
     @atomic closed::Bool
     @atomic slot_released::Bool
+    # When the connection was opened or last returned to the pool, by `time_ns()`
+    # and by `_wall_time_ns()`; see `_idle_age_ns`.
     last_used_ns::Int64
+    last_used_wall_ns::Int64
     # Server-advertised keep-alive idle bound (`Keep-Alive: timeout=<s>`, less
     # `_KEEPALIVE_TIMEOUT_MARGIN_NS`) in ns; `0` when the peer gave no hint.
     keepalive_timeout_ns::Int64
+end
+
+# The wall-clock time in nanoseconds since the Unix epoch.
+_wall_time_ns()::Int64 = round(Int64, time() * 1.0e9)
+
+# How long a pooled connection has been idle: from `since_ns` (by `time_ns()`)
+# and `since_wall_ns` (by `_wall_time_ns()`) to now. `time_ns()` is not moved by
+# changes to the system time, but on Linux it stops while the machine is
+# suspended, as a Fly.io Machine or a sleeping laptop is. A connection left idle
+# through a 10-minute suspend looks only as old as the time the machine ran,
+# though the peer or a NAT has long since dropped it. The wall clock counts the
+# suspend. The idle age is the larger of the two, so neither a suspend nor the
+# system time being set back makes an old connection look new.
+@inline function _idle_age_ns(since_ns::Int64, since_wall_ns::Int64, now_ns::Int64, now_wall_ns::Int64)::Int64
+    return max(now_ns - since_ns, now_wall_ns - since_wall_ns)
 end
 
 const _CONN_WAITER_WAITING = UInt8(0)
@@ -185,14 +203,17 @@ mutable struct _RequestWriteState
     @atomic continue_state::UInt8
     @atomic stop_upload::Bool
     @atomic allow_writer_close::Bool
-    @atomic head_written::Bool
     @atomic writer_done::Bool
     # The upload's failure, set before the writer closes the connection over it.
     @atomic err::Union{Nothing,Exception}
+    # Wakes the upload task waiting for `100 Continue`: it fires at the wait's
+    # deadline, or at once when the response decides the wait.
+    continue_timer::Union{Nothing,IOPoll.TimerState}
 end
 
 function _RequestWriteState(expects_continue::Bool)
-    return _RequestWriteState(expects_continue, _REQUEST_WRITE_CONTINUE_PENDING, false, true, false, false, nothing)
+    continue_timer = expects_continue ? IOPoll.TimerState() : nothing
+    return _RequestWriteState(expects_continue, _REQUEST_WRITE_CONTINUE_PENDING, false, true, false, nothing, continue_timer)
 end
 
 """
@@ -216,7 +237,8 @@ connections.
 - `idle_timeout_ns`: how long, in nanoseconds, an idle HTTP/1 or HTTP/2
   connection stays reusable; `0` means no limit. Keep it below the idle timeout
   of NATs and load balancers on the path, often a few minutes, so that requests
-  are not sent on connections they dropped. A response header
+  are not sent on connections they dropped. Idle time includes time the machine
+  spent suspended or asleep. A response header
   `Keep-Alive: timeout=N` shortens it to `N - 1` seconds for that connection.
 - `max_line_bytes`, `max_header_bytes`: the longest HTTP/1 response line and the
   largest response head (and chunked trailers); a longer one fails the request
@@ -244,6 +266,8 @@ mutable struct Transport
     conns_per_host::Dict{String,Int}
     @atomic idle_total::Int
     @atomic closed::Bool
+    # Ends `waiters` waits at their request deadlines.
+    const deadline_watch::_DeadlineWatch
 end
 
 mutable struct H1Body <: AbstractBody
@@ -328,6 +352,7 @@ function Transport(;
         Dict{String,Int}(),
         0,
         false,
+        _DeadlineWatch(),
     )
 end
 
@@ -425,15 +450,19 @@ end
     return @atomic :acquire write_state.continue_state
 end
 
-@inline function _request_write_mark_continue_allowed!(write_state::_RequestWriteState)::Nothing
-    @atomic :release write_state.continue_state = _REQUEST_WRITE_CONTINUE_ALLOWED
+# Records the answer to `Expect: 100-continue` and wakes the upload task.
+function _request_write_decide_continue!(write_state::_RequestWriteState, state::UInt8)::Nothing
+    @atomic :release write_state.continue_state = state
+    timer = write_state.continue_timer
+    timer === nothing || IOPoll.schedule_timer!(timer::IOPoll.TimerState, Int64(time_ns()))
     return nothing
 end
 
-@inline function _request_write_mark_continue_suppressed!(write_state::_RequestWriteState)::Nothing
-    @atomic :release write_state.continue_state = _REQUEST_WRITE_CONTINUE_SUPPRESSED
-    return nothing
-end
+@inline _request_write_mark_continue_allowed!(write_state::_RequestWriteState)::Nothing =
+    _request_write_decide_continue!(write_state, _REQUEST_WRITE_CONTINUE_ALLOWED)
+
+@inline _request_write_mark_continue_suppressed!(write_state::_RequestWriteState)::Nothing =
+    _request_write_decide_continue!(write_state, _REQUEST_WRITE_CONTINUE_SUPPRESSED)
 
 @inline function _request_write_should_stop(write_state::Union{Nothing,_RequestWriteState})::Bool
     write_state === nothing && return false
@@ -455,17 +484,6 @@ end
     return nothing
 end
 
-@inline function _request_write_mark_head_written!(write_state::Union{Nothing,_RequestWriteState})::Nothing
-    write_state === nothing && return nothing
-    @atomic :release (write_state::_RequestWriteState).head_written = true
-    return nothing
-end
-
-@inline function _request_write_head_written(write_state::Union{Nothing,_RequestWriteState})::Bool
-    write_state === nothing && return true
-    return @atomic :acquire (write_state::_RequestWriteState).head_written
-end
-
 @inline function _request_write_done(write_state::Union{Nothing,_RequestWriteState})::Bool
     write_state === nothing && return true
     return @atomic :acquire (write_state::_RequestWriteState).writer_done
@@ -475,10 +493,6 @@ end
     write_state === nothing && return nothing
     @atomic :release (write_state::_RequestWriteState).writer_done = true
     return nothing
-end
-
-@inline function _request_write_head_written_or_done(write_state::Union{Nothing,_RequestWriteState})::Bool
-    return _request_write_head_written(write_state) || _request_write_done(write_state)
 end
 
 @inline function _request_write_error(write_state::Union{Nothing,_RequestWriteState})::Union{Nothing,Exception}
@@ -497,22 +511,6 @@ end
     return _is_peer_close_error(err)
 end
 
-function _wait_request_head!(write_state::_RequestWriteState, writer_task::Task, request_deadline::Int64)::Nothing
-    head_ready = () -> _request_write_head_written_or_done(write_state) || istaskdone(writer_task)
-    if request_deadline == 0
-        while !head_ready()
-            IOPoll.timedwait(head_ready, 0.05; pollint=0.001)
-        end
-    else
-        status = IOPoll.timedwait(head_ready, max((request_deadline - Int64(time_ns())) / 1.0e9, 0.0); pollint=0.001)
-        status == :timed_out && throw(IOPoll.DeadlineExceededError())
-    end
-    if _request_write_done(write_state) || istaskdone(writer_task)
-        wait(writer_task)
-    end
-    return nothing
-end
-
 # When to stop waiting for `100 Continue`; a zero `timeout_ns` sends the body at once.
 function _expect_continue_deadline_ns(timeout_ns::Int64, request_deadline::Int64, now_ns::Int64=Int64(time_ns()))::Int64
     timeout_ns == 0 && return now_ns
@@ -521,18 +519,21 @@ function _expect_continue_deadline_ns(timeout_ns::Int64, request_deadline::Int64
     return min(request_deadline, timeout_deadline)
 end
 
+# Waits until the response allows the body (`true`), suppresses it (`false`),
+# or the wait times out (`true`: send the body anyway).
 function _await_expect_continue!(write_state::_RequestWriteState, request::Request, request_deadline::Int64)::Bool
     deadline_ns = _expect_continue_deadline_ns(_request_expect_continue_timeout_ns(request), request_deadline)
+    timer = write_state.continue_timer::IOPoll.TimerState
+    # Arm before reading the state: an answer recorded after the read re-arms
+    # the timer for now, so the wait below ends at once.
+    armed = deadline_ns > Int64(time_ns()) && IOPoll.schedule_timer!(timer, deadline_ns)
     while true
         state = _request_write_continue_state(write_state)
         state == _REQUEST_WRITE_CONTINUE_ALLOWED && return true
         state == _REQUEST_WRITE_CONTINUE_SUPPRESSED && return false
-        remaining_ns = deadline_ns - Int64(time_ns())
-        remaining_ns <= 0 && return true
-        IOPoll.timedwait(() -> begin
-            state_now = _request_write_continue_state(write_state)
-            return state_now == _REQUEST_WRITE_CONTINUE_ALLOWED || state_now == _REQUEST_WRITE_CONTINUE_SUPPRESSED
-        end, remaining_ns / 1.0e9; pollint=0.001)
+        # Unarmed, the deadline has passed or the poller has stopped.
+        (armed && Int64(time_ns()) < deadline_ns) || return true
+        IOPoll.waittimer(timer)
     end
 end
 
@@ -750,45 +751,73 @@ function _deliver_waiter_error_locked!(waiter::_ConnWaiter, err::Exception)::Boo
     return true
 end
 
+"""
+    _wait_for_conn!(transport, waiter, deadline_ns, context=nothing; clock_ns=time_ns)
+
+Wait until `waiter` is handed a pooled connection (returned) or a slot to dial
+one (returns `:dial`), or fails. It throws `IOPoll.DeadlineExceededError` once
+`deadline_ns` (absolute `time_ns()`, `0` for none) passes, and the
+`CanceledError` of `context` once `cancel!` is called on it. A waiter
+handed a connection or a slot before either keeps it.
+"""
 function _wait_for_conn!(
     transport::Transport,
     waiter::_ConnWaiter,
-    deadline_ns::Int64;
+    deadline_ns::Int64,
+    context::Union{Nothing,RequestContext}=nothing;
     clock_ns::Function=time_ns,
-    wait_for::Function=IOPoll.timedwait,
 )
-    while true
-        state = @atomic :acquire waiter.state
-        if state == _CONN_WAITER_CONN
-            return waiter.conn::Conn
-        elseif state == _CONN_WAITER_DIAL
-            return :dial
-        elseif state == _CONN_WAITER_ERROR
-            throw(waiter.err::Exception)
-        elseif state == _CONN_WAITER_CANCELED
-            throw(IOPoll.DeadlineExceededError())
-        end
-        if deadline_ns == 0
-            wait(waiter.signal)
-            continue
-        end
-        now_ns = Int64(clock_ns())
-        if now_ns >= deadline_ns
-            lock(transport.lock)
-            try
-                if _waiter_waiting(waiter)
-                    _remove_waiter_locked!(transport, waiter.key, waiter)
-                    @atomic :release waiter.state = _CONN_WAITER_CANCELED
-                    throw(IOPoll.DeadlineExceededError())
-                end
-            finally
-                unlock(transport.lock)
-            end
-            continue
-        end
-        timeout_s = min((deadline_ns - now_ns) / 1.0e9, 0.05)
-        wait_for(() -> (@atomic :acquire waiter.state) != _CONN_WAITER_WAITING, timeout_s; pollint=0.001)
+    # `cancel!` fails the wait; `_on_cancel!` runs this now if already canceled.
+    on_cancel = context === nothing ? nothing : let ctx = context::RequestContext
+        () -> _cancel_conn_waiter!(transport, waiter, ctx)
     end
+    on_cancel === nothing || _on_cancel!(context::RequestContext, on_cancel)
+    try
+        while true
+            state = @atomic :acquire waiter.state
+            if state == _CONN_WAITER_CONN
+                return waiter.conn::Conn
+            elseif state == _CONN_WAITER_DIAL
+                return :dial
+            elseif state == _CONN_WAITER_ERROR
+                throw(waiter.err::Exception)
+            elseif state == _CONN_WAITER_CANCELED
+                throw(IOPoll.DeadlineExceededError())
+            end
+            if deadline_ns != 0 && Int64(clock_ns()) >= deadline_ns
+                lock(transport.lock)
+                try
+                    if _waiter_waiting(waiter)
+                        _remove_waiter_locked!(transport, waiter.key, waiter)
+                        @atomic :release waiter.state = _CONN_WAITER_CANCELED
+                        throw(IOPoll.DeadlineExceededError())
+                    end
+                finally
+                    unlock(transport.lock)
+                end
+                continue
+            end
+            _wait_until!(transport.deadline_watch, waiter.signal, deadline_ns)
+        end
+    finally
+        on_cancel === nothing || _remove_cancel_callback!(context::RequestContext, on_cancel)
+    end
+end
+
+# Fails `waiter` with the `CanceledError` of `ctx` and wakes it, unless it was
+# already handed a connection, a dial slot, or an error. Runs as a `cancel!`
+# callback: `transport.lock` is never held across I/O.
+function _cancel_conn_waiter!(transport::Transport, waiter::_ConnWaiter, ctx::RequestContext)::Nothing
+    failed = false
+    lock(transport.lock)
+    try
+        failed = _deliver_waiter_error_locked!(waiter, _canceled_error(ctx))
+        failed && _remove_waiter_locked!(transport, waiter.key, waiter)
+    finally
+        unlock(transport.lock)
+    end
+    failed && _notify_waiter!(waiter)
+    return nothing
 end
 
 function _prepare_conn_for_reuse!(conn::Conn)
@@ -798,6 +827,7 @@ function _prepare_conn_for_reuse!(conn::Conn)
         conn.tcp === nothing || TCP.set_deadline!(conn.tcp::TCP.Conn, Int64(0))
     end
     conn.last_used_ns = time_ns()
+    conn.last_used_wall_ns = _wall_time_ns()
     return nothing
 end
 
@@ -930,25 +960,25 @@ function _write_request_head!(
     return use_chunked, trailer_values
 end
 
-function _write_request_streaming!(
-    request_io::IOBuffer,
+# Writes the request head to `stream`. Returns whether the body is chunked and
+# the trailers to send after it.
+function _send_request_head!(request_io::IOBuffer, stream, request::Request, plan::_ProxyPlan)::Tuple{Bool,Headers}
+    use_chunked, trailer_values = _write_request_head!(request_io, request, plan)
+    _write_request_bytes!(stream, request_io)
+    return use_chunked, trailer_values
+end
+
+# Writes the request body after its head. Returns `false` when the upload
+# stopped before the whole body was sent.
+function _write_request_body!(
     stream,
     request::Request,
-    plan::_ProxyPlan,
+    use_chunked::Bool,
+    trailer_values::Headers,
     write_state::Union{Nothing,_RequestWriteState}=nothing,
     request_deadline::Int64=Int64(0),
 )::Bool
-    if request.content_length >= 0 && request.body isa BytesBody && !headercontains(request.headers, "Transfer-Encoding", "chunked")
-        _write_request_head!(request_io, request, plan)
-        _write_request_bytes!(stream, request_io)
-        _request_write_mark_head_written!(write_state)
-        !_request_write_should_wait_for_continue(write_state) || (_await_expect_continue!(write_state::_RequestWriteState, request, request_deadline) || return false)
-        return _write_exact_bytes_body_transport!(stream, request.body::BytesBody, request.content_length, write_state)
-    end
-    use_chunked, trailer_values = _write_request_head!(request_io, request, plan)
-    _write_request_bytes!(stream, request_io)
-    _request_write_mark_head_written!(write_state)
-    !_request_has_body(request) && return true
+    _request_has_body(request) || return true
     !_request_write_should_wait_for_continue(write_state) || (_await_expect_continue!(write_state::_RequestWriteState, request, request_deadline) || return false)
     if use_chunked
         return _write_chunked_body_transport!(stream, request.body, trailer_values, write_state)
@@ -961,19 +991,26 @@ function _write_request_streaming!(
     return _write_exact_body_transport!(stream, body, request.content_length, write_state)
 end
 
-# Keep task captures concrete so ahead-of-time compilation retains its entry method.
+function _write_request_streaming!(request_io::IOBuffer, stream, request::Request, plan::_ProxyPlan)::Bool
+    use_chunked, trailer_values = _send_request_head!(request_io, stream, request, plan)
+    return _write_request_body!(stream, request, use_chunked, trailer_values)
+end
+
+# Writes the request body on a task of its own, after the caller has sent the
+# head. Keep task captures concrete so ahead-of-time compilation retains its
+# entry method.
 function _start_request_writer!(
-    request_io::IOBuffer,
     stream::S,
     request::Request,
-    plan::_ProxyPlan,
+    use_chunked::Bool,
+    trailer_values::Headers,
     write_state::_RequestWriteState,
     request_deadline::Int64,
     conn::Conn,
 ) where {S}
     return Threads.@spawn begin
         try
-            _write_request_streaming!(request_io, stream, request, plan, write_state, request_deadline)
+            _write_request_body!(stream, request, use_chunked, trailer_values, write_state, request_deadline)
         catch err
             ex = err isa Exception ? err : ProtocolError("request upload failed")
             @atomic :release write_state.err = ex
@@ -1121,7 +1158,7 @@ function _new_conn_tcp!(
     connect_deadline_ns::Int64=Int64(0),
 )::Conn
     tcp = _new_tcp_conn!(plan, address, host_resolver, connect_deadline_ns)
-    return Conn(plan.pool_key, plan.first_hop_address, false, tcp, nothing, _ConnReader(tcp), IOBuffer(), false, false, false, time_ns(), Int64(0))
+    return Conn(plan.pool_key, plan.first_hop_address, false, tcp, nothing, _ConnReader(tcp), IOBuffer(), false, false, false, time_ns(), _wall_time_ns(), Int64(0))
 end
 
 function _new_conn_tls!(
@@ -1139,7 +1176,7 @@ function _new_conn_tls!(
         tls = TLS.client(tcp, cfg)
         connect_deadline_ns == 0 || TLS.set_deadline!(tls, connect_deadline_ns)
         TLS.handshake!(tls)
-        return Conn(plan.pool_key, plan.first_hop_address, true, tcp, tls, _ConnReader(tls), IOBuffer(), false, false, false, time_ns(), Int64(0))
+        return Conn(plan.pool_key, plan.first_hop_address, true, tcp, tls, _ConnReader(tls), IOBuffer(), false, false, false, time_ns(), _wall_time_ns(), Int64(0))
     catch err
         @try_ignore TCP.close(tcp)
         # Type TLS failures at the site where the phase is known: a TLSError
@@ -1150,13 +1187,13 @@ function _new_conn_tls!(
     end
 end
 
-function _evict_expired_idle_locked!(transport::Transport, key::String, now_ns::Int64)::Vector{Conn}
+function _evict_expired_idle_locked!(transport::Transport, key::String, now_ns::Int64, now_wall_ns::Int64)::Vector{Conn}
     idle_list = get(() -> nothing, transport.idle, key)
     idle_list === nothing && return Conn[]
     kept = Conn[]
     stale = Conn[]
     for conn in idle_list::Vector{Conn}
-        age_ns = now_ns - conn.last_used_ns
+        age_ns = _idle_age_ns(conn.last_used_ns, conn.last_used_wall_ns, now_ns, now_wall_ns)
         expired = (transport.idle_timeout_ns > 0 && age_ns > transport.idle_timeout_ns) ||
                   (conn.keepalive_timeout_ns > 0 && age_ns > conn.keepalive_timeout_ns)
         if _conn_closed(conn) || expired
@@ -1220,6 +1257,7 @@ function _acquire_conn!(
     tls_handshake_timeout_ns::Int64=Int64(0),
     ;
     force_fresh::Bool=false,
+    context::Union{Nothing,RequestContext}=nothing,
 )::Conn
     _transport_closed(transport) && throw(ProtocolError("transport is closed"))
     waiter = nothing
@@ -1230,8 +1268,7 @@ function _acquire_conn!(
         lock(transport.lock)
         try
             _transport_closed(transport) && throw(ProtocolError("transport is closed"))
-            now_ns = Int64(time_ns())
-            append!(stale, _evict_expired_idle_locked!(transport, plan.pool_key, now_ns))
+            append!(stale, _evict_expired_idle_locked!(transport, plan.pool_key, Int64(time_ns()), _wall_time_ns()))
             idle_list = get(() -> nothing, transport.idle, plan.pool_key)
             while idle_list !== nothing && !isempty(idle_list::Vector{Conn})
                 conn = pop!(idle_list::Vector{Conn})
@@ -1290,7 +1327,7 @@ function _acquire_conn!(
                 tls_handshake_timeout_ns,
             )
         end
-        result = _wait_for_conn!(transport, waiter::_ConnWaiter, acquire_deadline_ns)
+        result = _wait_for_conn!(transport, waiter::_ConnWaiter, acquire_deadline_ns, context)
         if result === :dial
             return _dial_reserved_conn!(
                 transport,
@@ -1425,6 +1462,9 @@ function Base.close(transport::Transport)
     end
     _close_owned_conns!(transport, to_close)
     foreach(_notify_waiter!, waiters_to_notify)
+    # Every waiter now has an error to take, and new requests fail; this ends
+    # the watcher of the waiters' deadlines.
+    _close_deadline_watch!(transport.deadline_watch)
     return nothing
 end
 
@@ -1647,11 +1687,11 @@ function _keepalive_timeout_hint_ns(hdrs::Headers)::Int64
         for param in eachsplit(value, ',')
             eq = findfirst(==('='), param)
             eq === nothing && continue
-            name = strip(SubString(param, firstindex(param), prevind(param, eq)))
+            name = _strip_ows(SubString(param, firstindex(param), prevind(param, eq)))
             _ascii_lowercase_equal(name, "timeout") || continue
-            raw = strip(SubString(param, nextind(param, eq)))
+            raw = _strip_ows(SubString(param, nextind(param, eq)))
             if ncodeunits(raw) >= 2 && startswith(raw, '"') && endswith(raw, '"')
-                raw = strip(SubString(raw, nextind(raw, firstindex(raw)), prevind(raw, lastindex(raw))))
+                raw = _strip_ows(SubString(raw, nextind(raw, firstindex(raw)), prevind(raw, lastindex(raw))))
             end
             (!isempty(raw) && all(isdigit, raw)) || continue
             secs = tryparse(Int64, raw)
@@ -2005,7 +2045,7 @@ function _roundtrip_incoming!(
     while true
         attempt_request = request
         request_deadline = _request_deadline_ns(attempt_request)
-        plan = _proxy_plan(proxy_config, secure, String(address))
+        plan = _proxy_plan(proxy_config, secure, String(address), server_name === nothing ? nothing : String(server_name))
         connect_host_resolver = _request_connect_host_resolver(transport.host_resolver, attempt_request)
         connect_deadline_ns = _request_connect_phase_deadline_ns(transport.host_resolver, attempt_request)
         tls_handshake_timeout_ns = _request_connect_phase_timeout_ns(transport.host_resolver, attempt_request)
@@ -2022,6 +2062,7 @@ function _roundtrip_incoming!(
             connect_deadline_ns,
             tls_handshake_timeout_ns;
             force_fresh = attempt > transport.max_idle_per_host,
+            context = request_ctx,
         )
         was_reused = conn.reused
         cancel_cb = let conn = conn
@@ -2049,17 +2090,22 @@ function _roundtrip_incoming!(
             write_state = has_request_body ? _RequestWriteState(_request_expects_continue(attempt_request)) : nothing
             writer_task = nothing
             if has_request_body
+                # The head goes out from this task, so the response can be read
+                # right after it. The body is written by a task of its own: a
+                # server may answer once it has the head and close before taking
+                # the body, and that answer is read below.
+                use_chunked, trailer_values = try
+                    _send_request_head!(request_io, deadline_stream, attempt_request, plan)
+                catch
+                    @try_ignore begin
+                        body_close!(attempt_request.body)
+                    end
+                    rethrow()
+                end
                 writer_task = _start_request_writer!(
-                    request_io, deadline_stream, attempt_request, plan,
+                    deadline_stream, attempt_request, use_chunked, trailer_values,
                     write_state::_RequestWriteState, request_deadline, conn,
                 )
-                _wait_request_head!(write_state::_RequestWriteState, writer_task::Task, request_deadline)
-                # A server may answer once it has the head and close before taking
-                # the body; that answer is read below.
-                err = _request_write_error(write_state)
-                if err !== nothing && !(_request_write_head_written(write_state) && _request_write_peer_closed(err::Exception))
-                    throw(err::Exception)
-                end
             else
                 try
                     _write_request_streaming!(request_io, deadline_stream, attempt_request, plan)
@@ -2100,15 +2146,9 @@ function _roundtrip_incoming!(
                 _request_write_disallow_close!(write_state::_RequestWriteState)
                 _set_conn_write_deadline!(conn, Int64(time_ns()))
             end
-            if has_request_body && !early_final
-                if request_deadline == 0
-                    wait(writer_task::Task)
-                else
-                    status = IOPoll.timedwait(() -> istaskdone(writer_task::Task), max((request_deadline - Int64(time_ns())) / 1.0e9, 0.0); pollint=0.001)
-                    status == :timed_out && throw(IOPoll.DeadlineExceededError())
-                    wait(writer_task::Task)
-                end
-            end
+            # Without an early final response the writer has finished, and its
+            # task only has to return.
+            has_request_body && !early_final && wait(writer_task::Task)
             if has_request_body && writer_task !== nothing && istaskdone(writer_task::Task)
                 err = _request_write_error(write_state)
                 if err !== nothing

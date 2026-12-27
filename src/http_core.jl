@@ -29,6 +29,10 @@ end
     _PROTOCOL_ERROR_BODY_TOO_LARGE = 3
     # A server response body that does not match its own Content-Length.
     _PROTOCOL_ERROR_RESPONSE_LENGTH = 4
+    # An HTTP/2 header block over the peer's SETTINGS_MAX_HEADER_LIST_SIZE.
+    _PROTOCOL_ERROR_PEER_HEADER_LIST = 5
+    # An HTTP/2 flow-control violation by the peer (RFC 9113 FLOW_CONTROL_ERROR).
+    _PROTOCOL_ERROR_FLOW_CONTROL = 6
 end
 
 """
@@ -393,6 +397,261 @@ function _wrap_server_listen_error(err, address::AbstractString)
     return err
 end
 
+# Deadline-bounded waits. `wait` on a `Threads.Condition` or `Threads.Event` has
+# no timeout, so a wait that must also end at a deadline registers it with a
+# `_DeadlineWatch`, which notifies the condition once the deadline passes.
+
+const _DeadlineWaitable = Union{Threads.Condition,Threads.Event}
+
+"""
+    _DeadlineWatch()
+
+Ends the waits of one owner (an HTTP/2 client or server connection, a connection
+pool) on `Threads.Condition`s and `Threads.Event`s at their deadlines.
+
+`_wait_until!` registers the condition and its absolute `time_ns()` deadline
+here before it blocks and removes the registration once it wakes. While
+registrations exist, one watcher task sleeps on a Reseau poller timer armed for
+the earliest deadline. When the timer fires, the watcher removes each
+registration whose deadline has passed and notifies its condition (every waiter
+on it), then re-arms the timer for the earliest deadline left, or ends when none
+is left. A woken waiter rechecks its state and deadline, as after any `notify`.
+
+The owner calls `_close_deadline_watch!` when it closes, which wakes every
+registered wait and ends the watcher. A wait that starts afterward is timed like
+any other: it starts a new watcher, which ends with that wait.
+"""
+mutable struct _DeadlineWatch
+    const lock::ReentrantLock
+    # Registered waits, matched by index. Guarded by `lock`.
+    const conds::Vector{_DeadlineWaitable}
+    const deadlines::Vector{Int64}
+    # The running watcher's timer (`nothing` when no watcher runs) and the
+    # deadline it is armed for. Guarded by `lock`.
+    timer::Union{Nothing,IOPoll.TimerState}
+    armed_ns::Int64
+    # Set by `_close_deadline_watch!` for the running watcher, which wakes every
+    # registration at its next wake and clears it. Guarded by `lock`.
+    wake_all::Bool
+end
+
+_DeadlineWatch() = _DeadlineWatch(ReentrantLock(), _DeadlineWaitable[], Int64[], nothing, Int64(0), false)
+
+"""
+    _wait_until!(watch, cond, deadline_ns)
+
+Wait on `cond` until it is notified or `deadline_ns` passes. `deadline_ns` is an
+absolute `time_ns()` value, and `0` waits without a deadline. As with `wait`,
+callers hold the lock of a `Threads.Condition`, and afterward recheck their state
+and whether the deadline has passed.
+
+A stopped Reseau poller leaves the wait without a deadline. The poller stops
+only with its sockets, so the waits on their conditions end once those fail.
+"""
+function _wait_until!(watch::_DeadlineWatch, cond::_DeadlineWaitable, deadline_ns::Int64)::Nothing
+    if deadline_ns == 0 || !_watch_deadline!(watch, cond, deadline_ns)
+        wait(cond)
+        return nothing
+    end
+    try
+        wait(cond)
+    finally
+        _unwatch_deadline!(watch, cond, deadline_ns)
+    end
+    return nothing
+end
+
+# Registers a wait on `cond` that must end by `deadline_ns`, starting a watcher
+# or arming its timer earlier if needed. Returns `false`, registering nothing,
+# when the Reseau poller has stopped.
+function _watch_deadline!(watch::_DeadlineWatch, cond::_DeadlineWaitable, deadline_ns::Int64)::Bool
+    lock(watch.lock)
+    try
+        timer = watch.timer
+        if timer === nothing
+            new_timer = IOPoll.TimerState()
+            IOPoll.schedule_timer!(new_timer, deadline_ns) || return false
+            watch.timer = new_timer
+            watch.armed_ns = deadline_ns
+            _start_deadline_watcher!(watch, new_timer)
+        elseif deadline_ns < watch.armed_ns
+            IOPoll.schedule_timer!(timer::IOPoll.TimerState, deadline_ns) || return false
+            watch.armed_ns = deadline_ns
+        end
+        push!(watch.conds, cond)
+        push!(watch.deadlines, deadline_ns)
+        return true
+    finally
+        unlock(watch.lock)
+    end
+end
+
+# Removes one registration of `cond` at `deadline_ns`, unless the watcher
+# already removed it.
+function _unwatch_deadline!(watch::_DeadlineWatch, cond::_DeadlineWaitable, deadline_ns::Int64)::Nothing
+    lock(watch.lock)
+    try
+        conds = watch.conds
+        deadlines = watch.deadlines
+        for i in eachindex(conds)
+            if deadlines[i] == deadline_ns && conds[i] === cond
+                _remove_deadline_entry!(watch, i)
+                break
+            end
+        end
+    finally
+        unlock(watch.lock)
+    end
+    return nothing
+end
+
+# Order does not matter, so the last entry fills the gap. Callers hold `watch.lock`.
+function _remove_deadline_entry!(watch::_DeadlineWatch, i::Int)::Nothing
+    last = length(watch.conds)
+    if i != last
+        watch.conds[i] = watch.conds[last]
+        watch.deadlines[i] = watch.deadlines[last]
+    end
+    pop!(watch.conds)
+    pop!(watch.deadlines)
+    return nothing
+end
+
+"""
+    _close_deadline_watch!(watch)
+
+Wake every wait registered with `watch` and end its watcher. Owners call it when
+they close: the woken waiters recheck their state and find the owner closed. It
+does not stop `watch` from timing waits that start later, so a wait that begins
+on a closed owner still ends at its deadline.
+"""
+function _close_deadline_watch!(watch::_DeadlineWatch)::Nothing
+    timer = nothing
+    lock(watch.lock)
+    try
+        timer = watch.timer
+        # Without a watcher there are no registrations to wake.
+        timer === nothing && return nothing
+        watch.wake_all = true
+    finally
+        unlock(watch.lock)
+    end
+    # Firing the timer now wakes the watcher. When the poller has stopped, it
+    # already closed the timer, which also wakes the watcher.
+    IOPoll.schedule_timer!(timer::IOPoll.TimerState, Int64(time_ns()))
+    return nothing
+end
+
+function _start_deadline_watcher!(watch::_DeadlineWatch, timer::IOPoll.TimerState)::Nothing
+    Threads.@spawn _run_deadline_watcher!(watch, timer)
+    return nothing
+end
+
+# The watcher task. Each time `timer` fires it wakes the registrations whose
+# deadline has passed, and it ends once none is left. If it fails, it wakes
+# every registration before it ends, so no wait is left without its deadline:
+# the woken waiters recheck, and those that wait again start a new watcher.
+function _run_deadline_watcher!(watch::_DeadlineWatch, timer::IOPoll.TimerState)::Nothing
+    due = _DeadlineWaitable[]
+    try
+        while _wake_due_deadline_waits!(watch, timer, due)
+        end
+    catch
+        _abandon_deadline_watcher!(watch, timer, due)
+    end
+    return nothing
+end
+
+# One round of the watcher: wait for `timer`, then notify the registrations
+# whose deadline has passed, or all of them when `watch.wake_all` is set or the
+# poller stopped (which closes `timer`). Returns whether registrations are left,
+# with `timer` re-armed for the earliest; otherwise `watch` has no watcher.
+function _wake_due_deadline_waits!(watch::_DeadlineWatch, timer::IOPoll.TimerState, due::Vector{_DeadlineWaitable})::Bool
+    wake_all = !IOPoll.waittimer(timer)
+    now_ns = Int64(time_ns())
+    running = true
+    lock(watch.lock)
+    try
+        conds = watch.conds
+        deadlines = watch.deadlines
+        wake_all |= watch.wake_all
+        watch.wake_all = false
+        next_ns = typemax(Int64)
+        i = 1
+        while i <= length(conds)
+            if wake_all || deadlines[i] <= now_ns
+                push!(due, conds[i])
+                _remove_deadline_entry!(watch, i)
+            else
+                next_ns = min(next_ns, deadlines[i])
+                i += 1
+            end
+        end
+        if !isempty(conds) && !IOPoll.schedule_timer!(timer, next_ns)
+            # The poller stopped after this timer fired.
+            append!(due, conds)
+            empty!(conds)
+            empty!(deadlines)
+        end
+        if isempty(conds)
+            running = false
+            watch.timer = nothing
+            watch.armed_ns = Int64(0)
+        else
+            watch.armed_ns = next_ns
+        end
+    finally
+        unlock(watch.lock)
+    end
+    for cond in due
+        _notify_deadline_waiter!(cond)
+    end
+    empty!(due)
+    return running
+end
+
+# The watcher that owns `timer` failed. Drop every registration and notify its
+# condition, along with the ones in `due` that the failed round had not
+# notified yet, and leave `watch` without a watcher.
+function _abandon_deadline_watcher!(watch::_DeadlineWatch, timer::IOPoll.TimerState, due::Vector{_DeadlineWaitable})::Nothing
+    lock(watch.lock)
+    try
+        append!(due, watch.conds)
+        empty!(watch.conds)
+        empty!(watch.deadlines)
+        if watch.timer === timer
+            watch.timer = nothing
+            watch.armed_ns = Int64(0)
+            watch.wake_all = false
+        end
+    finally
+        unlock(watch.lock)
+    end
+    for cond in due
+        try
+            _notify_deadline_waiter!(cond)
+        catch
+        end
+    end
+    empty!(due)
+    return nothing
+end
+
+function _notify_deadline_waiter!(cond::Threads.Condition)::Nothing
+    lock(cond)
+    try
+        notify(cond; all=true)
+    finally
+        unlock(cond)
+    end
+    return nothing
+end
+
+function _notify_deadline_waiter!(event::Threads.Event)::Nothing
+    notify(event)
+    return nothing
+end
+
 """An empty `Vector{UInt8}` to pass as a body that has no bytes. It is shared, so do not modify it."""
 const nobody = UInt8[]
 const _BASE64_ALPHABET = codeunits("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
@@ -471,16 +730,34 @@ end
     return b + 0x20
 end
 
+# One byte per byte value: 1 if a token (RFC 9110 §5.6.2) may contain it.
+const _TOKEN_TABLE = String(UInt8[
+    (0x30 <= b <= 0x39 || 0x41 <= b <= 0x5a || 0x61 <= b <= 0x7a || b in codeunits("!#\$%&'*+-.^_`|~")) for b in 0x00:0xff
+])
+@inline _is_token_byte(b::UInt8)::Bool = @inbounds codeunit(_TOKEN_TABLE, Int(b) + 1) != 0x00
+
 function _valid_header_field_name(name::AbstractString)::Bool
     raw = name isa String ? (name::String) : String(name)
     isempty(raw) && return false
-    @inbounds for b in codeunits(raw)
-        (0x30 <= b <= 0x39 || 0x41 <= b <= 0x5a || 0x61 <= b <= 0x7a ||
-         b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 || b == 0x27 ||
-         b == 0x2a || b == 0x2b || b == 0x2d || b == 0x2e || b == 0x5e || b == 0x5f ||
-         b == 0x60 || b == 0x7c || b == 0x7e) || return false
+    for b in codeunits(raw)
+        _is_token_byte(b) || return false
     end
     return true
+end
+
+# Whether a field value can be sent as it is: no control bytes other than tabs,
+# and no space or tab at either end. Same answer as
+# `_normalize_header_field_value(value) === value`.
+function _is_normal_header_field_value(value::String)::Bool
+    bytes = codeunits(value)
+    isempty(bytes) && return true
+    @inbounds (bytes[1] == 0x20 || bytes[1] == 0x09 || bytes[end] == 0x20 || bytes[end] == 0x09) && return false
+    bad = false
+    @inbounds @simd for i in eachindex(bytes)
+        b = bytes[i]
+        bad |= ((b < 0x20) & (b != 0x09)) | (b == 0x7f)
+    end
+    return !bad
 end
 
 function _normalize_header_field_value(value::AbstractString)::Union{Nothing,String}
@@ -680,6 +957,9 @@ mutable struct Headers <: AbstractVector{Pair{String,String}}
 
     """Copy the pair storage of an existing `Headers`."""
     Headers(headers::Headers) = new(copy(headers.entries))
+
+    # Uses `entries` itself as the storage.
+    global _adopt_headers(entries::Vector{Pair{String,String}}) = new(entries)
 end
 
 function Headers(hint::Integer)
@@ -803,6 +1083,22 @@ function mkheaders(headers_input)
     end
     return headers
 end
+
+function mkheaders(items::Vector{Pair{String,String}})
+    # Only neighbors with the same name need the joining that `appendheader` does.
+    for i in 2:length(items)
+        _ascii_equal_fold(first(items[i - 1]), first(items[i])) || continue
+        headers = Headers(length(items))
+        for item in items
+            appendheader(headers, item)
+        end
+        return headers
+    end
+    return _adopt_headers(copy(items))
+end
+
+# Headers that the caller's collection does not share.
+@inline _own_headers(items)::Headers = items isa Headers ? copy(items) : mkheaders(items)
 
 mkheaders(items::Tuple{Vararg{Union{Pair,Tuple}}}; kwargs...) =
     mkheaders(Base.Iterators.flatten((items, kwargs)))
@@ -1111,7 +1407,10 @@ function _ascii_case(s::AbstractString, upper::Bool, unicode::Bool)::String
     changes = false
     @inbounds for b in units
         if b >= 0x80 && unicode
-            return upper ? uppercase(str) : lowercase(str)
+            # Base's case mapping throws on invalid UTF-8, which peers can send
+            # as header bytes; fold only the ASCII letters of such a string.
+            isvalid(str) && return upper ? uppercase(str) : lowercase(str)
+            unicode = false
         end
         changes |= lo <= b <= hi
     end
@@ -1155,6 +1454,17 @@ end
     # Most values have nothing to trim; return a String as is.
     s isa String && lo == firstindex(s) && hi == lastindex(s) && return s
     return String(SubString(s, lo, hi))
+end
+
+# `strip` for header text: removes only SP and HTAB, HTTP's whitespace (OWS,
+# RFC 9110 §5.6.3), and returns a view. Base `strip` checks characters with
+# `isspace`, which throws InvalidCharError on overlong UTF-8 that a peer can
+# send in a header value.
+@inline function _strip_ows(s::AbstractString)::SubString{String}
+    str = s isa Union{String,SubString{String}} ? s : String(s)
+    lo, hi = _trim_http_ows_bounds(codeunits(str))
+    hi < lo && return SubString(str, 1, 0)
+    return SubString(str, lo, thisind(str, hi))
 end
 
 @inline function _trim_http_ows_bounds(bytes)::Tuple{Int,Int}
@@ -1285,6 +1595,11 @@ struct _RequestTimeoutConfig
     expect_continue_timeout_ns::Int64
 end
 
+struct _CancelCallbacks
+    lock::ReentrantLock
+    list::Vector{Function}
+end
+
 """
     RequestContext(; deadline_ns=0)
 
@@ -1295,6 +1610,12 @@ the context of a request a server is handling.
 `deadline_ns` is an absolute `time_ns()` value, or `0` for no deadline. A client
 request still running at the deadline throws [`TimeoutError`](@ref), and
 [`cancel!`](@ref) makes it throw [`CanceledError`](@ref).
+
+A server cancels the context of an HTTP/2 request when the request's stream is
+reset, as when the client cancels the request, or when its connection closes. A
+handler can check [`canceled`](@ref) to stop work that no client will receive.
+An HTTP/1 server does not watch the connection while a handler runs; the handler
+learns that the client has gone when a write to it fails.
 
 Application data is stored under `Symbol` keys:
 
@@ -1310,13 +1631,21 @@ mutable struct RequestContext
     cancel_message::Union{Nothing,String}
     metadata::Union{Nothing,Dict{Symbol,Any}}
     timeout_config::Union{Nothing,_RequestTimeoutConfig}
-    cancel_callbacks_lock::ReentrantLock
-    cancel_callbacks::Vector{Function}
+    # Made by the first `_on_cancel!` or `cancel!`. Most requests never need it.
+    @atomic cancel_callbacks::Union{Nothing,_CancelCallbacks}
+end
+
+function _cancel_callbacks!(ctx::RequestContext)::_CancelCallbacks
+    current = @atomic :acquire ctx.cancel_callbacks
+    current === nothing || return current
+    fresh = _CancelCallbacks(ReentrantLock(), Function[])
+    seen, swapped = @atomicreplace :acquire_release :acquire ctx.cancel_callbacks nothing => fresh
+    return swapped ? fresh : seen::_CancelCallbacks
 end
 
 function RequestContext(; deadline_ns::Integer=Int64(0))
     deadline_ns < 0 && throw(ArgumentError("deadline_ns must be >= 0"))
-    return RequestContext(Int64(deadline_ns), false, nothing, nothing, nothing, ReentrantLock(), Function[])
+    return RequestContext(Int64(deadline_ns), false, nothing, nothing, nothing, nothing)
 end
 
 """
@@ -1335,21 +1664,28 @@ end
     cancel!(ctx; message="request canceled") -> ctx
 
 Cancel the request that uses `ctx`. Its current read or write stops, and the
-request throws a [`CanceledError`](@ref) carrying `message`. `cancel!` does not
+request throws a [`CanceledError`](@ref) carrying `message`. Only the first call
+takes effect, so a later call does not replace its `message`. `cancel!` does not
 throw itself.
 """
 function cancel!(ctx::RequestContext; message::AbstractString="request canceled")
-    @atomic :release ctx.canceled_flag = true
-    ctx.cancel_message = String(message)
-    lock(ctx.cancel_callbacks_lock)
+    registered = _cancel_callbacks!(ctx)
+    lock(registered.lock)
     callbacks = try
-        copy(ctx.cancel_callbacks)
+        canceled(ctx) && return ctx
+        # Set the message before the flag, so a task that sees the flag sees the message.
+        ctx.cancel_message = String(message)
+        @atomic :release ctx.canceled_flag = true
+        copy(registered.list)
     finally
-        unlock(ctx.cancel_callbacks_lock)
+        unlock(registered.lock)
     end
     for cb in callbacks
         try
-            cb()
+            # A runtime call, because `juliac --trim` rejects a call on an
+            # abstract `Function`. A trimmed program can run only methods
+            # compiled into it, and `_on_cancel!` compiles one per callback type.
+            ccall(:jl_apply_generic, Any, (Any, Ptr{Any}, UInt32), cb, C_NULL, UInt32(0))
         catch
             # callbacks must not propagate errors back into cancel!
         end
@@ -1369,30 +1705,28 @@ end
 """
     _on_cancel!(ctx, callback) -> ctx
 
-Register `callback` (a zero-argument function) to run when `cancel!(ctx)` fires.
-If `ctx` is already canceled, `callback` runs immediately. Internal helper used
-by the transport layer to interrupt in-flight reads/writes.
+Register `callback` (a zero-argument function) to run once, when `ctx` is first
+canceled. If `ctx` is already canceled, `callback` runs immediately. Internal
+helper used by the transport layer to interrupt in-flight reads/writes.
+`cancel!` can run callbacks on an HTTP/2 server connection's frame reader, so a
+callback must not wait for I/O or for a lock that I/O can hold.
 """
 function _on_cancel!(ctx::RequestContext, callback::Function)
-    if (@atomic :acquire ctx.canceled_flag)
-        try
-            callback()
-        catch
-        end
-        return ctx
-    end
-    lock(ctx.cancel_callbacks_lock)
+    registered = _cancel_callbacks!(ctx)
+    lock(registered.lock)
     try
-        if (@atomic :acquire ctx.canceled_flag)
-            try
-                callback()
-            catch
-            end
-        else
-            push!(ctx.cancel_callbacks, callback)
+        if !canceled(ctx)
+            push!(registered.list, callback)
+            return ctx
         end
     finally
-        unlock(ctx.cancel_callbacks_lock)
+        unlock(registered.lock)
+    end
+    # As in cancel!, never call out while holding the callback lock.
+    try
+        # Keep a compiled method that cancel! can call in a trimmed program.
+        @noinline callback()
+    catch
     end
     return ctx
 end
@@ -1403,16 +1737,18 @@ end
 Remove a previously-registered cancellation callback if still present.
 """
 function _remove_cancel_callback!(ctx::RequestContext, callback::Function)
-    lock(ctx.cancel_callbacks_lock)
+    registered = @atomic :acquire ctx.cancel_callbacks
+    registered === nothing && return ctx
+    lock(registered.lock)
     try
-        for (idx, cb) in enumerate(ctx.cancel_callbacks)
+        for (idx, cb) in enumerate(registered.list)
             if cb === callback
-                deleteat!(ctx.cancel_callbacks, idx)
+                deleteat!(registered.list, idx)
                 break
             end
         end
     finally
-        unlock(ctx.cancel_callbacks_lock)
+        unlock(registered.lock)
     end
     return ctx
 end
@@ -2025,8 +2361,8 @@ function Response(
     response_body::B=EmptyBody();
     body=_NoBodyKeyword(),
     reason::AbstractString="",
-    headers=Headers(),
-    trailers=Headers(),
+    headers=(),
+    trailers=(),
     content_length::Integer=Int64(-1),
     proto_major::Integer=1,
     proto_minor::Integer=1,
@@ -2051,8 +2387,8 @@ function Response(
     return Response{typeof(actual_body)}(
         Int(status),
         String(reason),
-        copy(mkheaders(headers)),
-        copy(mkheaders(trailers)),
+        headers === () ? Headers() : _own_headers(headers),
+        trailers === () ? Headers() : _own_headers(trailers),
         actual_body,
         actual_content_length,
         UInt8(proto_major),

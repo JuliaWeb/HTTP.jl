@@ -475,6 +475,11 @@ end
     # A server stream with no live connection (e.g. one built from a buffered
     # request) reports no peer address rather than throwing.
     @test HT.peeraddr(HT.Stream(HT.Request("GET", "/"))) === nothing
+
+    # Connections report IPv4 or IPv6 endpoints; anything else is not an address.
+    v6 = NC.SocketAddrV6(ntuple(i -> i == 16 ? 0x01 : 0x00, 16), 8080)
+    @test HT._ip_addr(v6) === v6
+    @test HT._ip_addr(nothing) === nothing
 end
 
 @testset "HTTP server peeraddr exposes the client socket address over TLS" begin
@@ -719,9 +724,33 @@ end
     end
 end
 
+@testset "HTTP fileserver reads request paths as the router does" begin
+    # A path is split on '/' before decoding, so an encoded slash is part of a
+    # segment, not a separator.
+    @test_throws ArgumentError HT._decoded_request_path_segments("/docs%2Findex.html")
+    @test HT._decoded_request_path_segments("/my%20docs/a+b%2B.txt") == ["my docs", "a+b+.txt"]
+    mktempdir() do dir
+        mkpath(joinpath(dir, "admin"))
+        write(joinpath(dir, "admin", "secret.txt"), "secret")
+        router = HT.Router()
+        HT.register!(router, "GET", "/admin/**", _ -> HT.Response(403))
+        HT.register!(router, "GET", "/**", HT.fileserver(dir))
+        @test router(HT.Request("GET", "/admin/secret.txt")).status == 403
+        # Each other spelling of the guarded path takes the guarded route, or
+        # the fileserver refuses it.
+        for target in ("/%61dmin/secret.txt", "/%61dmin%2Fsecret.txt", "//admin/secret.txt",
+                       "/./admin/secret.txt", "/x/../admin/secret.txt", "/admin%2fsecret.txt",
+                       "/admin./secret.txt", "/admin%20/secret.txt", "/admin/secret.txt.")
+            resp = router(HT.Request("GET", target))
+            @test resp.status in (400, 403)
+            HT.body_close!(resp.body)
+        end
+    end
+end
+
 @testset "HTTP fileserver Windows backslash path traversal" begin
-    # Regression for the Windows path-traversal vector: URL-decoding happens
-    # before splitting the request path on '/', so an encoded backslash (%5c),
+    # Regression for the Windows path-traversal vector: each segment is
+    # URL-decoded after splitting the request path on '/', so an encoded backslash (%5c),
     # a drive specifier ("C:\\..."), or a UNC prefix ("\\\\host\\share")
     # survives as a single segment that is not equal to '.' or '..'. On Windows
     # joinpath would then honor those separators / absolute forms and escape the
@@ -1052,6 +1081,12 @@ end
         raw, closed = _raw_http_request_until_close(HT.port(server), "POST / HTTP/1.1\r\nHost: $(address)\r\nContent-Length: 0\r\nExpect: fancy-feature\r\nConnection: close\r\n\r\n")
         @test occursin("HTTP/1.1 417", raw)
         @test closed
+        # Header bytes that are not UTF-8 get the same answer, not a dropped connection.
+        for value in ("\xff-continue", "\xe0\x8f\x88")
+            raw, closed = _raw_http_request_until_close(HT.port(server), "POST / HTTP/1.1\r\nHost: $(address)\r\nContent-Length: 0\r\nExpect: $(value)\r\nConnection: close\r\n\r\n")
+            @test occursin("HTTP/1.1 417", raw)
+            @test closed
+        end
     finally
         _run_test_operation(() -> HT.forceclose(server))
         _run_test_operation(() -> wait(server))
@@ -1181,6 +1216,28 @@ end
         foreach(close, bodies)
         _run_test_operation(() -> HT.forceclose(server))
         _run_test_operation(() -> wait(server))
+    end
+end
+
+@testset "HTTP server closes a connection that sends no request without a response" begin
+    for allow_h2c in (true, false)
+        server = HT.serve!(req -> HT.Response(200, "ok"), "127.0.0.1", 0; listenany = true, allow_h2c = allow_h2c)
+        try
+            @test _raw_http_request(HT.port(server), "") == ""
+            @test startswith(_raw_http_request(HT.port(server), "G"), "HTTP/1.1 400")
+        finally
+            _run_test_operation(() -> HT.forceclose(server))
+            _run_test_operation(() -> wait(server))
+        end
+        # A peer that stays silent still gets 408 once the header deadline passes.
+        server = HT.serve!(req -> HT.Response(200, "ok"), "127.0.0.1", 0;
+            listenany = true, allow_h2c = allow_h2c, read_header_timeout_ns = 1)
+        try
+            @test startswith(_raw_http_request(HT.port(server), ""; close_write = false), "HTTP/1.1 408")
+        finally
+            _run_test_operation(() -> HT.forceclose(server))
+            _run_test_operation(() -> wait(server))
+        end
     end
 end
 
@@ -1632,6 +1689,33 @@ end
     end
 end
 
+@testset "HTTP server HEAD responses send only the GET body's Content-Length" for start in (HT.serve!, (h, args...; kw...) -> HT.listen!(HT.streamhandler(h), args...; kw...))
+    # A handler may skip building the body for HEAD, so an empty body says
+    # nothing about the GET body's length (RFC 9110 §8.6, #1581).
+    body = "hello world\n"
+    server = start("127.0.0.1", 0; listenany = true) do request
+        head = request.method == "HEAD"
+        request.target == "/explicit" && return HT.Response(200, ["Content-Length" => "12"], head ? UInt8[] : Vector{UInt8}(body))
+        request.target == "/full" && return HT.Response(200, body)
+        return HT.Response(200, head ? "" : body)
+    end
+    function head_content_length(target)
+        raw = _raw_http_request(HT.port(server), "HEAD $(target) HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        @test startswith(raw, "HTTP/1.1 200 OK\r\n")
+        @test endswith(raw, "\r\n\r\n")
+        m = match(r"\r\ncontent-length: ([^\r]*)\r\n"i, raw)
+        return m === nothing ? nothing : m[1]
+    end
+    try
+        @test head_content_length("/explicit") == "12"
+        @test head_content_length("/full") == "12"
+        @test head_content_length("/empty") === nothing
+    finally
+        _run_test_operation(() -> HT.forceclose(server))
+        _run_test_operation(() -> wait(server))
+    end
+end
+
 @testset "HTTP server ordinary handlers end an HTTP/1.0 streaming body by closing" begin
     # HTTP/1.0 has no chunked framing: a body of unknown length is sent as is and
     # the connection closes after it, even when the client asked for keep-alive.
@@ -1755,6 +1839,25 @@ end
     data = rand(UInt8, n)
     buffer_body(io, declared) = HT._buffer_server_request(
         HT.Request("POST", "/"; body = HT.FixedLengthBody(io, declared), content_length = declared), 64n)
+    io = IOBuffer(data)
+    @test buffer_body(io, 0).body isa HT.EmptyBody
+    @test position(io) == 0
+    small = data[1:16*1024]
+    @test buffer_body(IOBuffer(small), length(small)).body.data == small
+    # Allow room for the request and one 16 KiB body, but not a second copy.
+    @test minimum(@allocated(buffer_body(IOBuffer(small), length(small))) for _ in 1:3) < 24 * 1024
+    @test_throws HT.ParseError buffer_body(IOBuffer(small), length(small) + 1)
+    body = HT.FixedLengthBody(IOBuffer(small), 64)
+    @test_throws HT.ProtocolError HT._read_all_server_request_body(body, 63, Int64(64))
+    # A partially consumed body returns only the remaining bytes.
+    body = HT.FixedLengthBody(IOBuffer(small), 64)
+    @test HT.body_read!(body, Vector{UInt8}(undef, 1)) == 1
+    @test HT._read_all_server_request_body(body, 64, Int64(64)) == small[2:64]
+    for len in (64 * 1024, 64 * 1024 + 1)
+        io = IOBuffer(data)
+        @test buffer_body(io, len).body.data == data[1:len]
+        @test position(io) == len
+    end
     @test buffer_body(IOBuffer(data), n).body.data == data
     # Doubling up to the declared length costs under twice the body.
     @test minimum(@allocated(buffer_body(IOBuffer(data), n)) for _ in 1:3) < 5n ÷ 2
@@ -2276,6 +2379,28 @@ end
     end
 end
 
+@testset "HTTP server stream handlers see chunked request trailers" begin
+    raw_request(address) = "POST / HTTP/1.1\r\nHost: $(address)\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" *
+                           "5\r\nhello\r\n0\r\nX-Sum: 42\r\n\r\n"
+    echo(req) = HT.Response(200, "trailer=" * HT.header(req.trailers, "X-Sum", "none"))
+    stream_echo = function (stream)
+        req = HT.startread(stream)
+        _ = read(stream)
+        write(stream, "trailer=" * HT.header(req.trailers, "X-Sum", "none"))
+        return nothing
+    end
+    for handler in (stream_echo, HT.streamhandler(echo))
+        server = HT.listen!(handler, "127.0.0.1", 0; listenany = true)
+        try
+            raw = _raw_http_request(HT.port(server), raw_request(HT.server_addr(server)))
+            @test occursin("trailer=42", raw)
+        finally
+            _run_test_operation(() -> HT.forceclose(server))
+            _run_test_operation(() -> wait(server))
+        end
+    end
+end
+
 @testset "HTTP listen! reports a busy port as AddressInUseError" begin
     first_server = HT.listen!(stream -> nothing, "127.0.0.1", 0; listenany = true)
     port_num = HT.port(first_server)
@@ -2648,5 +2773,108 @@ end
         end
     finally
         HT.@try_ignore NC.close(listener)
+    end
+end
+
+@testset "HTTP server resets the connection when a close-delimited body fails" begin
+    # A response to HTTP/1.0 without Content-Length ends when the connection
+    # closes. After a clean close the client takes a failed body for the whole
+    # response (RFC 9112 §8), so the server resets the connection instead.
+    function failing_body()
+        sent = Ref(false)
+        return HT.CallbackBody(dst -> begin
+            sent[] && error("body failed")
+            sent[] = true
+            copyto!(dst, codeunits("partial"))
+            return 7
+        end, () -> nothing)
+    end
+    function stream_handler(stream)
+        HT.startread(stream)
+        HT.startwrite(stream)
+        write(stream, "partial")
+        error("body failed")
+    end
+    for tls in (false, true), (start, handler) in ((HT.serve!, _ -> HT.Response(200, failing_body())), (HT.listen!, stream_handler))
+        listener = if tls
+            Reseau.TLS.listen("tcp", "127.0.0.1:0", Reseau.TLS.Config(
+                verify_peer = false,
+                cert_file = joinpath(@__DIR__, "resources", "localhost-only.crt"),
+                key_file = joinpath(@__DIR__, "resources", "localhost-only.key"),
+            ))
+        else
+            NC.listen("tcp", "127.0.0.1:0")
+        end
+        logger = Test.TestLogger()
+        server = Logging.with_logger(() -> start(handler, listener), logger)
+        sock = tls ? Reseau.TLS.connect(NC.loopback_addr(HT.port(server)), Reseau.TLS.Config(verify_peer = false)) :
+                     NC.connect(NC.loopback_addr(HT.port(server)))
+        try
+            write(sock, "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            # Windows drops unread bytes on a reset, so the error can come
+            # before the head is read.
+            outcome = try
+                response = HT._read_response(HT._ConnReader(sock))
+                String(_read_all_server_bytes(response.body))
+            catch err
+                err
+            end
+            @test outcome isa (tls ? Reseau.TLS.TLSError : Base.SystemError)
+        finally
+            HTTP.@try_ignore close(sock)
+            close(server)
+        end
+        @test count(record -> record.message == "server handler error", logger.logs) == 1
+    end
+end
+
+@testset "HTTP server graceful close deadline" begin
+    server = HT.serve!(req -> HT.Response(200, "ok"), "127.0.0.1", 0; listenany = true)
+    try
+        for bad in (-0.1, NaN, Inf, -Inf)
+            @test_throws ArgumentError close(server; timeout = bad)
+            @test isopen(server)
+        end
+    finally
+        close(server; timeout = floatmax(Float64))
+    end
+
+    for timeout in (nothing, 30.0, 0.01, 0.0)
+        started, release = Base.Event(), Base.Event()
+        server = HT.serve!("127.0.0.1", 0; listenany = true) do req
+            notify(started)
+            wait(release)
+            return HT.Response(200, "drained")
+        end
+        address = HT.server_addr(server)
+        client = @async try
+            HT.get("http://$(address)/"; retry = false)
+        catch err
+            err
+        end
+        try
+            wait(started)
+            closing = @async close(server; timeout)
+            if timeout === nothing || timeout == 30.0
+                while HT._server_state(server) == HT._ServerState.RUNNING
+                    yield()
+                end
+                @test !istaskdone(closing)
+                notify(release)
+                response = fetch(client)
+                @test response.status == 200
+                @test String(response.body) == "drained"
+            else
+                # The peer must observe a closed socket before the handler returns.
+                @test fetch(client) isa Exception
+            end
+            wait(closing)
+            @test HT._server_state(server) == HT._ServerState.CLOSED
+            @test close(server; timeout = 0) === nothing
+        finally
+            notify(release)
+            HT.forceclose(server)
+            wait(client)
+        end
     end
 end

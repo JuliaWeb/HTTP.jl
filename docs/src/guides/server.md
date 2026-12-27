@@ -65,6 +65,14 @@ handler(req) = HEALTH
 A streamed body, such as an [`HTTP.CallbackBody`](@ref), can be sent only once.
 Sending it again gives the client a `500 Internal Server Error`.
 
+### HEAD requests
+
+The server never sends a body for a `HEAD` request. A handler can return the
+same response it returns for `GET`; the client gets that body's
+`Content-Length` without the body. A handler that skips building the body for
+`HEAD` can set the `Content-Length` header to the `GET` body's length itself.
+With an empty body and no such header, the response has no `Content-Length`.
+
 ## Stream Handlers
 
 A stream handler reads the request and writes the response itself:
@@ -112,7 +120,7 @@ a response body this way when it is not already in memory, such as a
 
 ## Interactive Thread Pool
 
-HTTP.jl runs its server tasks, including your handlers, on Julia's
+By default HTTP.jl runs its server tasks, including your handlers, on Julia's
 `:interactive` thread pool. That keeps the server answering requests, health
 checks included, while compute-heavy tasks keep the `:default` pool busy.
 
@@ -134,6 +142,26 @@ thread. Run them on the default pool and wait for the result:
 result = fetch(Threads.@spawn :default expensive_work())
 ```
 
+## Experimental HTTP/1 event loop
+
+On Linux x86-64 and ARM64, `HTTP.serve!` and `HTTP.serve` can use an event
+loop for small HTTP/1 requests over plain TCP. It is off by default.
+
+```julia
+server = HTTP.serve!(req -> HTTP.Response(200, "ok"), 8080; event_loop=true)
+```
+
+Each loop runs on Julia's `:default` pool and handles many connections. A
+handler gets fresh task-local storage on every call. If it waits, another
+task can take over polling. For handlers that compute without yielding,
+leave at least one other default thread free to run the server.
+
+The regular server takes over split or pipelined requests, HTTP/2 connections
+and streamed responses. A handoff keeps the bytes already read and the handler
+runs only once. Use `HTTP.listen!` for stream handlers. Passing
+`event_loop=true` with a TLS listener or on an unsupported platform throws
+`ArgumentError` at startup.
+
 ## Server Lifecycle
 
 Keep the `Server` that `serve!` or `listen!` returns:
@@ -141,8 +169,19 @@ Keep the `Server` that `serve!` or `listen!` returns:
 - `HTTP.port(server)` returns the bound port, which is useful with port `0`.
 - `wait(server)` blocks until the server stops accepting connections.
 - `close(server)` stops accepting connections and waits for the requests in
-  progress to finish.
+  progress to finish. Use `close(server; timeout=5)` for a five-second grace
+  period. The server closes any remaining connections when the period ends.
+  Handlers doing other work can continue after their connections close.
 - `HTTP.forceclose(server)` stops at once and closes every connection.
+
+A server compiles its connection handling for the type of its handler, so a new
+process answers its first request slowly when no package image has that code.
+A package that serves its own handler type can keep the code in its package
+image by calling [`HTTP.precompile_server`](@ref) in its precompile workload:
+
+```julia
+HTTP.precompile_server(typeof(handler))
+```
 
 ### Timeouts
 
@@ -210,7 +249,9 @@ server = HTTP.serve!(router, "127.0.0.1", 8080)
 Read the matched route and its path variables with `HTTP.getroute`,
 `HTTP.getparams`, and `HTTP.getparam`. A path that matches no route gets
 `404 Not Found`, and a path that matches with another method gets
-`405 Method Not Allowed`.
+`405 Method Not Allowed`. Each path segment is percent-decoded before it is
+matched, so `/%61dmin` takes the route `/admin`; path variables keep the text
+as sent, still percent-encoded.
 
 Middleware is a function that takes a handler and returns a new handler. The
 third argument of `Router` wraps every route registered on it. This router
@@ -224,6 +265,39 @@ router = HTTP.Router(
     timeout,
 )
 ```
+
+### Routers in native executables
+
+To compile a router with `juliac --trim=safe`, use
+[`HTTP.Handlers.static_dispatch`](@ref) as its middleware. A router can hold
+many different handler types. This option gives each route a compiled call
+for the empty and buffered requests that `HTTP.serve!` passes to handlers.
+
+The server also needs to know which response types it can receive. Include
+all the response types returned by your handlers and middleware, including
+the default 404 and 405 responses, in the type assertion on the served
+handler.
+
+```julia
+using HTTP
+
+const AppResponse = Union{HTTP.Response{String}, HTTP.Response{HTTP.EmptyBody}}
+
+function start_server()
+    router = HTTP.Router(HTTP.Handlers.default404, HTTP.Handlers.default405,
+        HTTP.Handlers.static_dispatch())
+    HTTP.register!(router, "GET", "/users/{id}") do req
+        return HTTP.Response(200, "user " * HTTP.getparam(req, "id", ""))
+    end
+    return HTTP.serve!(req -> router(req)::AppResponse, "127.0.0.1", 8080)
+end
+```
+
+Use `HTTP.Handlers.static_dispatch(auth_middleware)` to wrap each route
+with your own middleware. Register routes when the application starts.
+Precompiled packages cannot store the function pointers, and compiling
+handlers at registration adds startup time. Stream handlers passed to
+`HTTP.listen!` require a plain router.
 
 ### Request logging
 
@@ -261,40 +335,28 @@ The middleware also wraps stream handlers; their records add the client's
 `peer` address. Every record is in the `:access` log group, so it is easy to
 filter or route with a package such as LoggingExtras.jl.
 
-### Routers in native executables
+### Compression
 
-`juliac --trim=safe` rejects dynamic dispatch, and a router calls handlers of
-many types, so by default it calls each one through dynamic dispatch. Wrap the
-router's middleware in `HTTP.Handlers.static_dispatch` to call each handler
-through a function pointer compiled for it instead:
-
-```julia
-router = HTTP.Router(
-    HTTP.Handlers.default404,
-    HTTP.Handlers.default405,
-    HTTP.Handlers.static_dispatch(auth_middleware),  # or static_dispatch()
-)
-```
-
-Such a router serves `serve!` requests, not `listen!` streams. Register its
-routes at run time: the function pointers do not survive precompilation.
-Registering a route compiles its handler right away, so startup takes longer
-than with a plain router.
-
-The server also needs a response type it can compile its writes for, and a
-router's return type is unknown. State the response types the router's
-handlers return on the handler you pass to `serve!`:
+Wrap a request handler with `HTTP.Handlers.compression_middleware` to send
+gzip-compressed responses to clients that accept gzip. This works for JSON,
+HTML, CSS, JavaScript and other text formats.
 
 ```julia
-const AppResponse = Union{
-    HTTP.Response{String},
-    HTTP.Response{Vector{UInt8}},
-    HTTP.Response{HTTP.EmptyBody},
-    HTTP.Response{HTTP.SSEStream},
-}
+using HTTP
 
-server = HTTP.serve!(req -> router(req)::AppResponse, "127.0.0.1", 8080)
+server = HTTP.serve!(HTTP.Handlers.compression_middleware(router), "127.0.0.1", 8080)
 ```
+
+Set the response's `Content-Type` so the middleware can select a format.
+It skips most images, partial content, server-sent events and responses with
+a content encoding, digest or signature. It also skips responses whose known
+size is below `min_length` (1024 bytes by default). Compression starts
+immediately for streams of unknown size. Files served by [`HTTP.fileserver`](@ref)
+are compressed as they are sent when their type and size qualify.
+
+To skip compression for a response, give it `Cache-Control: no-transform`.
+Use this for a page that contains both a secret and text that someone else
+can choose, because its compressed size can reveal the secret.
 
 ## Static Files
 
@@ -313,6 +375,11 @@ file or directory. `spa_fallback` serves the given file for a missing path that
 does not look like a file name, as a single-page app needs. It answers
 `If-Modified-Since` and single `Range` requests, and also `If-None-Match` when
 you pass `etag`.
+
+A path with a `..` segment, an encoded slash (`%2F`), a backslash, or a name
+that ends in a dot or space (which Windows drops) gets `400 Bad Request`. Routes are case-sensitive, but the default file systems on
+macOS and Windows are not, so there `/ADMIN/x` serves `admin/x` even when a
+route guards `/admin/**`; check access in the handler when that matters.
 
 [`HTTP.servefile`](@ref) serves one file for a request, and
 [`HTTP.servecontent`](@ref) serves bytes or a seekable `IO` that you already

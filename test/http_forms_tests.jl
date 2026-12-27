@@ -169,6 +169,8 @@ end
     # No "mp4" brand here, so the expected classification is octet-stream.
     @test HT.sniff(mp4_boundary) == "application/octet-stream"
     @test HT.sniff(IOBuffer(mp4_boundary)) == "application/octet-stream"
+    # A box size of 2^31 or more does not fit a 32-bit Int.
+    @test HT.sniff(UInt8[0x80, 0x00, 0x00, 0x00, 'f', 't', 'y', 'p', 'm', 'p', '4', '2']) == "application/octet-stream"
     # Also exercise the exact 16-byte PoC from the report.
     poc = vcat(UInt8[0x00, 0x00, 0x00, 0x10], collect(codeunits("ftypXXXXYYYY")))
     @test length(poc) == 16
@@ -415,6 +417,14 @@ end
     @test_throws ArgumentError HT.Form(["f" => HT.Multipart("a.txt", IOBuffer("d"), "text/plain", "binary\nX: 1")])
 end
 
+@testset "multipart byte-vector values are sent as their bytes" begin
+    bytes = UInt8[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x00, 0xff]
+    form = HT.Form(["raw" => bytes, "view" => view(bytes, 2:4), "units" => codeunits("hé"), "n" => 1])
+    parts = HT.parse_multipart_form(HT.content_type(form), read(form))
+    @test [p.name for p in parts] == ["raw", "view", "units", "n"]
+    @test [read(p) for p in parts] == [bytes, bytes[2:4], Vector{UInt8}("hé"), Vector{UInt8}("1")]
+end
+
 @testset "multipart Content-Type parameters" begin
     body = Vector{UInt8}("--abc\r\nContent-Disposition: form-data; name=\"greeting\"\r\n\r\nhello\r\n--abc--\r\n")
     for ct in (
@@ -433,6 +443,12 @@ end
     @test HT.parse_multipart_form("multipart/mixed; boundary=abc", body) === nothing
     @test_throws ErrorException HT.parse_multipart_form("multipart/form-data; boundary=", body)
     @test_throws ErrorException HT.parse_multipart_form("multipart/form-data; boundary=" * 'a'^71, body)
+    # A part with no room for its header separator is malformed like any other
+    # part without one (it threw MethodError).
+    for part in ("", "ab", "a\r\n")
+        short = Vector{UInt8}("--b\r\n$(part)\r\n--b--\r\n")
+        @test_throws ErrorException HT.parse_multipart_form("multipart/form-data; boundary=b", short)
+    end
 
     # Any AbstractVector body works, including one that is not contiguous in memory.
     bytes = Vector{UInt8}("--b\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nv\r\n--b--\r\n")
@@ -441,4 +457,68 @@ end
     @test strided == bytes
     parts = HT.parse_multipart_form("multipart/form-data; boundary=b", strided)
     @test length(parts) == 1 && parts[1].name == "n" && String(read(parts[1])) == "v"
+end
+
+@testset "multipart parsers cap the number of parts" begin
+    function many_parts(n)
+        io = IOBuffer()
+        for _ in 1:n
+            write(io, "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n")
+        end
+        write(io, "--b--\r\n")
+        return take!(io)
+    end
+    ct = "multipart/form-data; boundary=b"
+    @test length(HT.parse_multipart_form(ct, many_parts(1000))) == 1000
+    @test_throws ErrorException HT.parse_multipart_form(ct, many_parts(1001))
+    @test length(HT.parse_multipart_form(ct, many_parts(1001); max_parts = 0)) == 1001
+    @test length(HT.parse_multipart_form(ct, many_parts(2); max_parts = 2)) == 2
+    @test_throws ErrorException HT.parse_multipart_form(ct, many_parts(3); max_parts = 2)
+    @test_throws ErrorException HT.parse_multipart(ct, many_parts(3), :formdata; max_parts = 2)
+    @test_throws ErrorException HT.parse_multipart_mixed("multipart/mixed; boundary=b", many_parts(3); max_parts = 2)
+    request = HT.Request("POST", "/"; headers = ["Content-Type" => ct], body = many_parts(3))
+    @test_throws ErrorException HT.parse_multipart_form(request; max_parts = 2)
+    @test length(HT.parse_multipart_form(request; max_parts = 3)) == 3
+end
+
+@testset "multipart boundary scan lets another thread's collection run" begin
+    # The scan allocates nothing. On a second thread it scans a vector that reads
+    # as filler until the scanning thread sees a finished collection, then as the
+    # closing delimiter. Without a safepoint in the scan, the collection the main
+    # thread requests waits until the scan gives up at `limit`.
+    probe = raw"""
+        using HTTP
+        mutable struct GCWatchBytes <: AbstractVector{UInt8}
+            const limit::Int
+            @atomic started::Bool
+            pauses::Int
+            stop::Int
+            by_gc::Bool
+        end
+        GCWatchBytes(limit) = GCWatchBytes(limit, false, 0, 0, false)
+        Base.size(v::GCWatchBytes) = (v.limit + 64,)
+        const TAIL = codeunits("\r\n--b--\r\n")
+        function Base.getindex(v::GCWatchBytes, i::Int)
+            if !(@atomic v.started)
+                v.pauses = Base.gc_num().pause
+                @atomic v.started = true
+            end
+            if v.stop == 0 && (i >= v.limit || ((i & 0xfff) == 0 && Base.gc_num().pause > v.pauses))
+                v.by_gc = i < v.limit
+                v.stop = i + 3
+            end
+            k = v.stop == 0 ? 0 : i - v.stop + 3
+            return 1 <= k <= length(TAIL) ? TAIL[k] : UInt8('x')
+        end
+        scan(v) = HTTP.find_multipart_boundary(v, collect(codeunits("b")))
+        fetch(Threads.@spawn scan(GCWatchBytes(1 << 16)))  # compile before the real run
+        v = GCWatchBytes(typemax(Int32) - 64)
+        t = Threads.@spawn scan(v)
+        while !(@atomic v.started) end
+        GC.gc(false)
+        found = fetch(t)
+        print(v.by_gc && found[1] ? "OK" : "the collection waited for the whole scan")
+    """
+    cmd = `$(Base.julia_cmd()) --project=$(dirname(Base.active_project())) --threads=2 -e $probe`
+    @test readchomp(cmd) == "OK"
 end

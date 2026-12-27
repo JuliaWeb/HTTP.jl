@@ -243,33 +243,9 @@ function _query_string(query)::String
         end
         return String(take!(encoded))
     end
-    _pair_string(k, v) = string(_percent_encode_query_component(k), "=", _percent_encode_query_component(v))
-    parts = String[]
-    if query isa AbstractDict
-        query_pairs = collect(pairs(query))
-        sort!(query_pairs; by=x -> String(x.first))
-        for (k, v) in query_pairs
-            push!(parts, _pair_string(k, v))
-        end
-        return join(parts, "&")
-    end
-    if query isa AbstractVector
-        for item in query
-            if item isa Pair
-                pair = item::Pair
-                push!(parts, _pair_string(pair.first, pair.second))
-                continue
-            end
-            if item isa Tuple && length(item) == 2
-                tup = item::Tuple
-                push!(parts, _pair_string(tup[1], tup[2]))
-                continue
-            end
-            throw(ArgumentError("unsupported query entry type $(typeof(item)); expected Pair or 2-tuple"))
-        end
-        return join(parts, "&")
-    end
-    throw(ArgumentError("unsupported query type $(typeof(query)); expected String, Dict, or vector of Pair/tuples"))
+    # A Dict has no order; sort it by name so the same Dict always gives the same URL.
+    params = _query_params(query isa AbstractDict ? sort!(collect(query); by=kv -> string(first(kv))) : query)
+    return join((string(_percent_encode_query_component(k), "=", _percent_encode_query_component(v)) for (k, v) in params), "&")
 end
 
 function _append_query(target::String, query)::String
@@ -277,6 +253,38 @@ function _append_query(target::String, query)::String
     isempty(query_s) && return target
     occursin('?', target) && return string(target, "&", query_s)
     return string(target, "?", query_s)
+end
+
+# The `name => value` parameters of a query or form collection: a dictionary, a
+# `NamedTuple`, a `Pair`, or a collection of pairs or 2-tuples. A vector value
+# repeats its parameter and a nested vector flattens, so `"a" => [1, [2]]` gives
+# `"a" => "1"` and `"a" => "2"`.
+function _query_params(query)::Vector{Pair{String,String}}
+    entries = query isa NamedTuple ? pairs(query) : query isa Pair ? (query,) : query
+    applicable(iterate, entries) ||
+        throw(ArgumentError("unsupported query type $(typeof(query)); expected a Dict, NamedTuple, Pair, or collection of pairs or 2-tuples"))
+    params = Pair{String,String}[]
+    for entry in entries
+        if entry isa Pair
+            _push_query_param!(params, entry.first, entry.second)
+        elseif entry isa Tuple && length(entry) == 2
+            _push_query_param!(params, entry[1], entry[2])
+        else
+            throw(ArgumentError("unsupported query entry type $(typeof(entry)); expected Pair or 2-tuple"))
+        end
+    end
+    return params
+end
+
+function _push_query_param!(params::Vector{Pair{String,String}}, name, value)
+    if value isa AbstractVector
+        for item in value
+            _push_query_param!(params, name, item)
+        end
+    else
+        push!(params, string(name) => string(value))
+    end
+    return params
 end
 
 @inline _uri_component_present(component)::Bool = component !== URIs.absent
@@ -352,14 +360,48 @@ function _check_url_host(host::AbstractString, bracketed::Bool)::Nothing
         (b >= 0x80 || _is_unreserved_form_byte(b) || _is_url_sub_delim(b)) ||
             throw(ArgumentError("invalid character $(repr(Char(b))) in URL host $(repr(host))"))
     end
+    # RFC 3986 §7.4: system resolvers read other numeric forms (`127.1`,
+    # `0x7f.1`, `2130706433`, `010.0.0.1`) as IPv4 addresses, differently on
+    # each platform, while URL parsers such as URIs.jl see a host name.
+    _host_ends_in_number(bytes) && !_is_dotted_decimal_ipv4(host) &&
+        throw(ArgumentError("invalid IPv4 address in URL host $(repr(host)); only dotted-decimal form is allowed"))
     return nothing
+end
+
+# RFC 3986 §3.2.2 IPv4address: four decimal octets without leading zeros.
+# `inet_pton` cannot decide this: macOS accepts `010.0.0.1` as 10.0.0.1.
+function _is_dotted_decimal_ipv4(host::AbstractString)::Bool
+    parts = split(host, '.')
+    length(parts) == 4 || return false
+    return all(p -> 1 <= ncodeunits(p) <= 3 && all(isdigit, p) && (p == "0" || p[1] != '0') &&
+        parse(Int, p) <= 255, parts)
+end
+
+# Whether the last label, ignoring one trailing dot, is decimal digits or
+# `0x` hex: a host the WHATWG URL parser reads as an IPv4 address.
+function _host_ends_in_number(bytes::AbstractVector{UInt8})::Bool
+    hi = lastindex(bytes)
+    hi >= 1 && bytes[hi] == UInt8('.') && (hi -= 1)
+    lo = hi
+    while lo >= 1 && bytes[lo] != UInt8('.')
+        lo -= 1
+    end
+    label = @view bytes[(lo + 1):hi]
+    isempty(label) && return false
+    all(b -> UInt8('0') <= b <= UInt8('9'), label) && return true
+    return length(label) >= 2 && label[1] == UInt8('0') && (label[2] | 0x20) == UInt8('x') &&
+        all(_is_url_hex, @view label[3:end])
 end
 
 # `url` with any userinfo left out, for error messages.
 function _url_for_message(url::AbstractString)::String
     s = String(url)
     sep = findfirst("://", s)
-    sep === nothing && return s
+    if sep === nothing
+        # Where the authority is cannot be told, so drop everything up to the last `@`.
+        at = findprev(isequal('@'), s, lastindex(s))
+        return at === nothing ? s : String(SubString(s, nextind(s, at)))
+    end
     start = last(sep) + 1
     stop = something(findnext(c -> c == '/' || c == '?' || c == '#', s, start), ncodeunits(s) + 1)
     at = findprev('@', s, prevind(s, stop))
@@ -371,7 +413,7 @@ function _parse_http_url(url::AbstractString, query=nothing)::_URLParts
     s = url isa String ? url : String(url)
     bytes = codeunits(s)
     scheme_idx = findfirst("://", s)
-    scheme_idx === nothing && throw(ArgumentError("URL must include http:// or https:// scheme: $s"))
+    scheme_idx === nothing && throw(ArgumentError("URL must include http:// or https:// scheme: $(_url_for_message(s))"))
     scheme_start = first(scheme_idx)
     scheme_end = last(scheme_idx)
     scheme_last = prevind(s, scheme_start)
@@ -401,11 +443,6 @@ function _parse_http_url(url::AbstractString, query=nothing)::_URLParts
         has_userinfo = !_text_range_empty(userinfo_range)
         authority_range = _text_range(nextind(s, at_idx), authority_range.last)
     end
-    # An empty port (`host:`) means the scheme's default port (RFC 3986 §3.2.3).
-    if !_text_range_empty(authority_range) && @inbounds(bytes[authority_range.last] == UInt8(':'))
-        authority_range = _text_range(authority_range.first, prevind(s, authority_range.last))
-    end
-
     _text_range_empty(authority_range) && throw(ArgumentError("URL missing host: $(_url_for_message(s))"))
 
     host_range = authority_range
@@ -427,7 +464,8 @@ function _parse_http_url(url::AbstractString, query=nothing)::_URLParts
             port_first = colon_idx + 1
         end
     end
-    has_explicit_port = port_first != 0
+    # An empty port (`host:`) means the scheme's default port (RFC 3986 §3.2.3).
+    has_explicit_port = port_first != 0 && port_first <= authority_range.last
     has_explicit_port && _check_url_port(SubString(s, port_first, authority_range.last))
     # RFC 9110 §4.2.1: an http(s) URI with an empty host is invalid. Dialing
     # one (`http://:8080/`) would reach the local machine.

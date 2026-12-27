@@ -565,6 +565,136 @@ end
     end
 end
 
+@testset "HTTP/2 server cancels the request context of a reset or disconnected stream" begin
+    contexts = Channel{HT.RequestContext}(2)
+    release = Channel{Nothing}(2)
+    server = HT.serve!("127.0.0.1", 0; listenany = true) do request
+        put!(contexts, HT.get_request_context(request))
+        take!(release)
+        return HT.Response(200)
+    end
+    address = HT.server_addr(server)
+    conn = nothing
+    try
+        conn, reader = _open_raw_h2_server_conn(address)
+        encoder = HT.Encoder()
+        _write_h2_server_request_headers!(conn::NC.Conn, encoder, UInt32(1), address, "/reset")
+        reset_context = take!(contexts)
+        _write_frame_h2_server_raw!(conn::NC.Conn, HT.RSTStreamFrame(UInt32(1), HT._H2_ERROR_CANCEL))
+        # The server handles frames in order, so this ACK follows the reset.
+        _write_frame_h2_server_raw!(conn::NC.Conn, HT.PingFrame(false, ntuple(UInt8, 8)))
+        _read_h2_server_frame_until!(conn::NC.Conn, reader, f -> f isa HT.PingFrame && (f::HT.PingFrame).ack)
+        @test HT.canceled(reset_context)
+
+        _write_h2_server_request_headers!(conn::NC.Conn, encoder, UInt32(3), address, "/disconnect")
+        closed_context = take!(contexts)
+        @test !HT.canceled(closed_context)
+        NC.close(conn::NC.Conn)
+        # The server stops tracking the connection after it fails its streams.
+        while !isempty(HT._server_conns(server))
+            yield()
+        end
+        @test HT.canceled(closed_context)
+    finally
+        put!(release, nothing)
+        put!(release, nothing)
+        conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+end
+
+@testset "HTTP/2 stream reset keeps a handler's own earlier cancel" begin
+    contexts = Channel{HT.RequestContext}(1)
+    release = Channel{Nothing}(1)
+    callback_runs = Threads.Atomic{Int}(0)
+    server = HT.serve!("127.0.0.1", 0; listenany = true) do request
+        context = HT.get_request_context(request)
+        HT._on_cancel!(context, () -> (Threads.atomic_add!(callback_runs, 1); nothing))
+        HT.cancel!(context; message = "handler gave up")
+        put!(contexts, context)
+        take!(release)
+        return HT.Response(200)
+    end
+    address = HT.server_addr(server)
+    conn = nothing
+    try
+        conn, reader = _open_raw_h2_server_conn(address)
+        _write_h2_server_request_headers!(conn::NC.Conn, HT.Encoder(), UInt32(1), address, "/give-up")
+        context = take!(contexts)
+        _write_frame_h2_server_raw!(conn::NC.Conn, HT.RSTStreamFrame(UInt32(1), HT._H2_ERROR_CANCEL))
+        # The server handles frames in order, so this ACK follows the reset.
+        _write_frame_h2_server_raw!(conn::NC.Conn, HT.PingFrame(false, ntuple(UInt8, 8)))
+        _read_h2_server_frame_until!(conn::NC.Conn, reader, f -> f isa HT.PingFrame && (f::HT.PingFrame).ack)
+        @test HT._cancel_message(context) == "handler gave up"
+        @test callback_runs[] == 1
+    finally
+        put!(release, nothing)
+        conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+end
+
+@testset "HTTP/2 stream reset does not wait on a proxied request's upstream writes" begin
+    # The upstream answers the handshake, then reports the RST_STREAM that the
+    # proxied request sends it once canceled.
+    upstream_listener = ND.listen("tcp", "127.0.0.1:0"; backlog = 8)
+    upstream_address = ND.join_host_port("127.0.0.1", Int((NC.addr(upstream_listener)::NC.SocketAddrV4).port))
+    upstream_reset = Channel{UInt32}(1)
+    upstream_task = errormonitor(Threads.@spawn begin
+        upstream = NC.accept(upstream_listener)
+        try
+            upstream_reader = HT._ConnReader(upstream)
+            readbytes!(upstream_reader, Vector{UInt8}(undef, length(HT._H2_PREFACE)))
+            _write_frame_h2_server_raw!(upstream, HT.SettingsFrame(false, Pair{UInt16, UInt32}[]))
+            reset = _read_h2_server_frame_until!(upstream, upstream_reader, f -> f isa HT.RSTStreamFrame)
+            put!(upstream_reset, (reset::HT.RSTStreamFrame).error_code)
+        finally
+            NC.close(upstream)
+        end
+    end)
+    client = HT.Client()
+    contexts = Channel{HT.RequestContext}(1)
+    server = HT.serve!("127.0.0.1", 0; listenany = true) do request
+        context = HT.get_request_context(request)
+        put!(contexts, context)
+        HTTP.@try_ignore HT.get("http://$(upstream_address)/proxied"; protocol = :h2, client = client, retry = false, context = context)
+        return HT.Response(200)
+    end
+    address = HT.server_addr(server)
+    conn = nothing
+    upstream_conn = nothing
+    try
+        conn, reader = _open_raw_h2_server_conn(address)
+        _write_h2_server_request_headers!(conn::NC.Conn, HT.Encoder(), UInt32(1), address, "/proxy")
+        context = take!(contexts)
+        # The proxied request is in flight once it registers its cancel callback.
+        while lock(() -> isempty(HT._cancel_callbacks!(context).list), HT._cancel_callbacks!(context).lock)
+            yield()
+        end
+        upstream_conn = lock(() -> only(only(values(client.h2_conns))), client.h2_lock)
+        # Holding the upstream write lock stands in for an upload stuck on a full socket.
+        lock((upstream_conn::HT.H2Connection).write_lock)
+        _write_frame_h2_server_raw!(conn::NC.Conn, HT.RSTStreamFrame(UInt32(1), HT._H2_ERROR_CANCEL))
+        _write_frame_h2_server_raw!(conn::NC.Conn, HT.PingFrame(false, ntuple(UInt8, 8)))
+        # The server handles frames in order, so this ACK follows the reset.
+        _read_h2_server_frame_until!(conn::NC.Conn, reader, f -> f isa HT.PingFrame && (f::HT.PingFrame).ack)
+        @test HT.canceled(context)
+        unlock((upstream_conn::HT.H2Connection).write_lock)
+        upstream_conn = nothing
+        @test take!(upstream_reset) == HT._H2_ERROR_CANCEL
+    finally
+        upstream_conn === nothing || unlock((upstream_conn::HT.H2Connection).write_lock)
+        conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
+        close(client)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+        HTTP.@try_ignore NC.close(upstream_listener)
+        HTTP.@try_ignore wait(upstream_task)
+    end
+end
+
 @testset "HTTP/2 ordinary handlers reject oversized buffered request bodies" begin
     called = Channel{Bool}(1)
     server = HT.serve!("127.0.0.1", 0; listenany = true, max_body_bytes = 4) do request
@@ -625,6 +755,36 @@ end
         @test data_frame isa HT.DataFrame
         @test String((data_frame::HT.DataFrame).data) == "ok|done"
         @test (data_frame::HT.DataFrame).end_stream
+    finally
+        HTTP.@try_ignore NC.close(conn)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+end
+
+@testset "HTTP/2 stream handler sees request trailers" begin
+    # The trailers are sent only once the handler runs, after its stream exists.
+    started = Channel{Bool}(1)
+    seen = Channel{String}(1)
+    server = HT.listen!("127.0.0.1", 0; listenany = true) do stream
+        req = HT.startread(stream)
+        put!(started, true)
+        _ = read(stream)
+        put!(seen, HT.header(req.trailers, "X-Trailer", "none"))
+        HT.setstatus(stream, 200)
+        HT.startwrite(stream)
+        return nothing
+    end
+    address = HT.server_addr(server)
+    conn, _ = _open_raw_h2_server_conn(address)
+    encoder = HT.Encoder()
+    try
+        _write_h2_server_request_headers!(conn, encoder, UInt32(1), address, "/trailers"; method = "POST", end_stream = false)
+        _write_frame_h2_server_raw!(conn, HT.DataFrame(UInt32(1), false, collect(codeunits("ok"))))
+        take!(started)
+        trailer_block = HT.encode_header_block(encoder, HT.HeaderField[HT.HeaderField("x-trailer", "done", false)])
+        _write_frame_h2_server_raw!(conn, HT.HeadersFrame(UInt32(1), true, true, trailer_block))
+        @test take!(seen) == "done"
     finally
         HTTP.@try_ignore NC.close(conn)
         HT.forceclose(server)
@@ -843,10 +1003,12 @@ end
     HT._apply_h2_peer_settings!(
         send_state,
         ReentrantLock(),
-        Pair{UInt16,UInt32}[UInt16(0x1) => typemax(UInt32)],
+        Pair{UInt16,UInt32}[UInt16(0x1) => typemax(UInt32), UInt16(0x6) => typemax(UInt32)],
     )
     @test send_state.header_encoder.max_table_size_limit == HT._MAX_ENCODER_DYNAMIC_TABLE_SIZE
     @test send_state.header_encoder.table.max_size == HT._MAX_ENCODER_DYNAMIC_TABLE_SIZE
+    # 2^32 - 1 fits a 64-bit Int; a 32-bit Int holds it as typemax(Int).
+    @test send_state.peer_max_header_list_size == (Sys.WORD_SIZE == 64 ? 4_294_967_295 : typemax(Int))
 end
 
 @testset "HTTP/2 server accepts duplicate peer settings in order" begin
@@ -999,7 +1161,11 @@ end
 end
 
 @testset "HTTP/2 streamhandler sends Content-Length for HEAD" begin
-    server = HT.listen!(HT.streamhandler(request -> HT.Response(200, "hello")), "127.0.0.1", 0; listenany = true)
+    # The suppressed body is not a body shorter than its Content-Length.
+    logger = Test.TestLogger()
+    server = Base.CoreLogging.with_logger(logger) do
+        HT.listen!(HT.streamhandler(request -> HT.Response(200, "hello")), "127.0.0.1", 0; listenany = true)
+    end
     address = HT.server_addr(server)
     conn = HT.connect_h2!(address; secure = false)
     try
@@ -1010,8 +1176,32 @@ end
         @test isempty(_read_all_h2_server(head_res.body))
     finally
         close(conn)
-        HT.forceclose(server)
-        HTTP.@try_ignore wait(server.serve_task::Task)
+        # Graceful close returns once the connection, and its logging, is done.
+        close(server)
+    end
+    @test isempty(logger.logs)
+end
+
+@testset "HTTP/2 HEAD responses send only the GET body's Content-Length" for start in (HT.serve!, (h, args...; kw...) -> HT.listen!(HT.streamhandler(h), args...; kw...))
+    # As over HTTP/1: an empty HEAD body says nothing about the GET body (#1581).
+    server = start("127.0.0.1", 0; listenany = true) do request
+        head = request.method == "HEAD"
+        request.target == "/explicit" && return HT.Response(200, ["Content-Length" => "5"], head ? UInt8[] : Vector{UInt8}("hello"))
+        return HT.Response(200, head ? "" : "hello")
+    end
+    address = HT.server_addr(server)
+    conn = HT.connect_h2!(address; secure = false)
+    try
+        for (target, expected) in (("/explicit", "5"), ("/empty", nothing))
+            head_req = HT.Request("HEAD", target; host = address, body = HT.EmptyBody(), content_length = 0, proto_major = 2, proto_minor = 0)
+            head_res = HT.h2_roundtrip!(conn, head_req)
+            @test head_res.status == 200
+            @test (HT.hasheader(head_res.headers, "Content-Length") ? HT.header(head_res.headers, "Content-Length") : nothing) == expected
+            @test isempty(_read_all_h2_server(head_res.body))
+        end
+    finally
+        close(conn)
+        close(server)
     end
 end
 
@@ -1254,7 +1444,7 @@ end
         @test closed
         if closed
             goaway = _read_h2_server_frame_until!(conn::NC.Conn, reader, f -> f isa HT.GoAwayFrame)
-            @test (goaway::HT.GoAwayFrame).error_code == HT._H2_ERROR_PROTOCOL
+            @test (goaway::HT.GoAwayFrame).error_code == HT._H2_ERROR_FLOW_CONTROL
             @test lock(() -> state.received_body_bytes, state.lock) == 3 * 16_384
         end
     finally
@@ -1411,6 +1601,36 @@ end
     HTTP.@try_ignore wait(server.serve_task::Task)
     fail_fast_resolver = ND.HostResolver(timeout_ns = Int64(1_000_000_000))
     @test_throws Exception HT.connect_h2!(address; secure = false, host_resolver = fail_fast_resolver)
+end
+
+@testset "HTTP/2 shutdown deadline includes a busy writer" begin
+    started, release = Base.Event(), Base.Event()
+    server = HT.serve!("127.0.0.1", 0; listenany = true) do req
+        notify(started)
+        wait(release)
+        return HT.Response(200, "late")
+    end
+    address = HT.server_addr(server)
+    conn = nothing
+    try
+        conn, reader = _open_raw_h2_server_conn(address)
+        _write_h2_server_request_headers!(conn, HT.Encoder(), UInt32(1), address, "/slow")
+        wait(started)
+        tracked = only(HT._server_conns(server))
+        hook = tracked.shutdown_hook::HT._H2ShutdownHook
+        lock(hook.write_lock) do
+            # Even a blocked GOAWAY must not postpone forced shutdown.
+            closing = @async close(server; timeout = 0.01)
+            wait(closing)
+            @test HT._server_state(server) == HT._ServerState.CLOSED
+            @test HT._conn_state(tracked) == HT._ConnState.CLOSED
+            @test !(@atomic hook.control.goaway_sent)
+        end
+    finally
+        notify(release)
+        conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
+        HT.forceclose(server)
+    end
 end
 
 @testset "HTTP/2 server close sends GOAWAY and drains active streams" begin
@@ -1804,11 +2024,17 @@ end
     finally
         unlock(conn_state.state_lock)
     end
-    @test_throws HT.ProtocolError HT._apply_h2_window_update!(
-        conn_state,
-        HT.WindowUpdateFrame(UInt32(0), UInt32(1)),
-    )
+    conn_err = try
+        HT._apply_h2_window_update!(conn_state, HT.WindowUpdateFrame(UInt32(0), UInt32(1)))
+        nothing
+    catch err
+        err
+    end
+    @test conn_err isa HT.ProtocolError
+    @test (conn_err::HT.ProtocolError).code == HT._PROTOCOL_ERROR_FLOW_CONTROL
 
+    # A stream window over the maximum is that stream's error: the window is
+    # left alone and the caller resets the stream.
     stream_state = HT._H2SendWindowState()
     HT._register_h2_send_window!(stream_state, UInt32(3))
     lock(stream_state.state_lock)
@@ -1817,11 +2043,9 @@ end
     finally
         unlock(stream_state.state_lock)
     end
-    @test_throws HT.ProtocolError HT._apply_h2_window_update!(
-        stream_state,
-        HT.WindowUpdateFrame(UInt32(3), UInt32(1)),
-    )
-    @test HT._apply_h2_window_update!(stream_state, HT.WindowUpdateFrame(UInt32(5), UInt32(1))) === nothing
+    @test HT._apply_h2_window_update!(stream_state, HT.WindowUpdateFrame(UInt32(3), UInt32(1)))
+    @test lock(() -> stream_state.stream_send_window[UInt32(3)], stream_state.state_lock) == Int64(0x7fff_ffff)
+    @test !HT._apply_h2_window_update!(stream_state, HT.WindowUpdateFrame(UInt32(5), UInt32(1)))
 end
 
 @testset "HTTP/2 server rejects request Content-Length mismatches" begin
@@ -1925,10 +2149,97 @@ end
         _write_h2_server_request_headers!(conn::NC.Conn, encoder, UInt32(1), address, "/ended"; end_stream = true)
         _write_frame_h2_server_raw!(conn::NC.Conn, HT.DataFrame(UInt32(1), true, collect(codeunits("late"))))
         reset_frame = _read_h2_server_frame_until!(conn::NC.Conn, reader, frame -> frame isa HT.RSTStreamFrame && (frame::HT.RSTStreamFrame).stream_id == UInt32(1))
-        @test (reset_frame::HT.RSTStreamFrame).error_code == UInt32(0x1)
+        # STREAM_CLOSED: the client had already ended the stream (RFC 9113 §6.1).
+        @test (reset_frame::HT.RSTStreamFrame).error_code == UInt32(0x5)
 
         _write_h2_server_request_headers!(conn::NC.Conn, encoder, UInt32(3), address, "/ok")
         @test _read_h2_server_text_response!(conn::NC.Conn, reader, decoder, UInt32(3)) == "ok"
+    finally
+        HTTP.@try_ignore put!(release, nothing)
+        conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+end
+
+# RFC 9113 §5.1 and §6.4 (frames for a stream the client never opened) and §8.4
+# (a client cannot push): each is a connection error of type PROTOCOL_ERROR.
+@testset "HTTP/2 server rejects frames for idle streams and client PUSH_PROMISE" begin
+    server = HT.serve!(request -> HT.Response(200, "ok"), "127.0.0.1", 0; listenany = true)
+    address = HT.server_addr(server)
+    try
+        frames = HT.AbstractFrame[
+            HT.RSTStreamFrame(UInt32(1), UInt32(0x8)),
+            HT.WindowUpdateFrame(UInt32(1), UInt32(1)),
+            # The server never pushes, so even-numbered streams are idle too.
+            HT.WindowUpdateFrame(UInt32(2), UInt32(1)),
+            HT.PushPromiseFrame(UInt32(1), UInt32(2), true, UInt8[]),
+        ]
+        for bad in frames
+            conn, reader = _open_raw_h2_server_conn(address)
+            try
+                _write_frame_h2_server_raw!(conn, bad)
+                # Frames are handled in order: a PING ACK first means the bad frame was accepted.
+                _write_frame_h2_server_raw!(conn, HT.PingFrame(false, ntuple(UInt8, 8)))
+                frame = _read_h2_server_frame_until!(conn, reader, f -> f isa HT.GoAwayFrame || f isa HT.PingFrame)
+                @test frame isa HT.GoAwayFrame
+                frame isa HT.GoAwayFrame && @test (frame::HT.GoAwayFrame).error_code == UInt32(0x1)
+            finally
+                HTTP.@try_ignore NC.close(conn)
+            end
+        end
+
+        # The same frames for a stream that was opened and has finished are ignored.
+        conn, reader = _open_raw_h2_server_conn(address)
+        try
+            encoder = HT.Encoder()
+            decoder = HT.Decoder()
+            _write_h2_server_request_headers!(conn, encoder, UInt32(1), address, "/a")
+            @test _read_h2_server_text_response!(conn, reader, decoder, UInt32(1)) == "ok"
+            _write_frame_h2_server_raw!(conn, HT.RSTStreamFrame(UInt32(1), UInt32(0x8)))
+            _write_frame_h2_server_raw!(conn, HT.WindowUpdateFrame(UInt32(1), UInt32(1)))
+            _write_h2_server_request_headers!(conn, encoder, UInt32(3), address, "/b")
+            @test _read_h2_server_text_response!(conn, reader, decoder, UInt32(3)) == "ok"
+        finally
+            HTTP.@try_ignore NC.close(conn)
+        end
+    finally
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+end
+
+# RFC 9113 §6.9.1: a WINDOW_UPDATE that takes a window over 2^31 - 1 resets the
+# stream, or for the connection window ends the connection, with FLOW_CONTROL_ERROR.
+@testset "HTTP/2 server answers send-window overflow with FLOW_CONTROL_ERROR" begin
+    release = Channel{Nothing}(1)
+    server = HT.serve!("127.0.0.1", 0; listenany = true) do request
+            request.target == "/held" && take!(release)
+            return HT.Response(200, "ok")
+        end
+    address = HT.server_addr(server)
+    conn = nothing
+    try
+        conn, reader = _open_raw_h2_server_conn(address)
+        encoder = HT.Encoder()
+        decoder = HT.Decoder()
+        _write_h2_server_request_headers!(conn::NC.Conn, encoder, UInt32(1), address, "/held")
+        # 65_535 + (2^31 - 1) is over the maximum window.
+        _write_frame_h2_server_raw!(conn::NC.Conn, HT.WindowUpdateFrame(UInt32(1), UInt32(0x7fff_ffff)))
+        _write_frame_h2_server_raw!(conn::NC.Conn, HT.PingFrame(false, ntuple(UInt8, 8)))
+        frame = _read_h2_server_frame_until!(conn::NC.Conn, reader, f -> f isa HT.RSTStreamFrame || f isa HT.GoAwayFrame || f isa HT.PingFrame)
+        @test frame isa HT.RSTStreamFrame
+        if frame isa HT.RSTStreamFrame
+            @test (frame::HT.RSTStreamFrame).stream_id == UInt32(1)
+            @test (frame::HT.RSTStreamFrame).error_code == UInt32(0x3)
+        end
+        # Other streams on the connection keep working.
+        _write_h2_server_request_headers!(conn::NC.Conn, encoder, UInt32(3), address, "/ok")
+        @test _read_h2_server_text_response!(conn::NC.Conn, reader, decoder, UInt32(3)) == "ok"
+
+        _write_frame_h2_server_raw!(conn::NC.Conn, HT.WindowUpdateFrame(UInt32(0), UInt32(0x7fff_ffff)))
+        goaway = _read_h2_server_frame_until!(conn::NC.Conn, reader, f -> f isa HT.GoAwayFrame)::HT.GoAwayFrame
+        @test goaway.error_code == UInt32(0x3)
     finally
         HTTP.@try_ignore put!(release, nothing)
         conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
@@ -2199,20 +2510,41 @@ end
     end
     @test_throws Reseau.IOPoll.DeadlineExceededError HT._reserve_h2_send_window!(send_state, UInt32(1), 1, Int64(1))
 
-    waited = Int64[]
+    # A clock still before the deadline makes the writer wait; the deadline watch
+    # alone wakes it, since nothing else notifies the condition.
     lock(send_state.state_lock)
     try
-        HT._wait_h2_send_window_locked!(
-            send_state,
-            Int64(10);
-            clock_ns = () -> Int64(4),
-            wait_ns = ns -> push!(waited, ns),
-        )
+        HT._wait_h2_send_window_locked!(send_state, Int64(10); clock_ns = () -> Int64(4))
         @test send_state.conn_send_window == 0
     finally
         unlock(send_state.state_lock)
     end
-    @test waited == Int64[6]
+    @test isempty(send_state.deadline_watch.conds)
+
+    # A writer with a deadline far away waits on the condition and wakes for credit.
+    watch = send_state.deadline_watch
+    task = errormonitor(Threads.@spawn HT._reserve_h2_send_window!(send_state, UInt32(1), 100, typemax(Int64)))
+    while !istaskdone(task) && lock(() -> isempty(watch.conds), watch.lock)
+        yield()
+    end
+    @test lock(() -> watch.deadlines == [typemax(Int64)], watch.lock)
+    # The writer registers while it holds `state_lock` and releases it by parking.
+    @test lock(() -> !isempty(send_state.window_condition.waitq), send_state.state_lock)
+    lock(send_state.state_lock)
+    try
+        send_state.conn_send_window = Int64(30)
+        notify(send_state.window_condition; all = true)
+    finally
+        unlock(send_state.state_lock)
+    end
+    @test fetch(task) == 30
+    @test isempty(send_state.deadline_watch.conds)
+    HT._fail_h2_send_window_state!(send_state)
+    # Closing the connection's send state wakes the watcher, which ends once it finds no registration.
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
 end
 
 @testset "HTTP/2 server writes ignore a write deadline left on the connection" begin
@@ -2275,16 +2607,66 @@ end
         server = HT.Server(handler = identity, idle_timeout_ns = 60_000_000_000)
         idle_state = HT._H2SendWindowState(0, server.idle_timeout_ns)
         @atomic idle_state.idle_deadline_ns = Int64(1)
-        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, idle_state, UInt32(0))
+        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, idle_state, UInt32(0), Int64(0))
         @test_throws Reseau.IOPoll.DeadlineExceededError readbytes!(conn, buf, 1)
         # An open stream gets the read timeout (none here) instead.
         states[UInt32(3)] = HT._H2ServerStreamState(UInt32(3))
-        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, idle_state, UInt32(0))
+        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, idle_state, UInt32(0), Int64(0))
         @test readbytes!(conn, buf, 1) == 1
     finally
         HTTP.@try_ignore NC.close(client)
         HTTP.@try_ignore NC.close(conn)
         HTTP.@try_ignore NC.close(listener)
+    end
+end
+
+@testset "HTTP/2 server gives a header block one deadline for all its frames" begin
+    listener = NC.listen("tcp", "127.0.0.1:0"; backlog = 1)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    client = ND.connect("tcp", ND.join_host_port("127.0.0.1", Int(laddr.port)))
+    conn = NC.accept(listener)
+    try
+        # A byte is waiting, so only a deadline that has passed fails a read.
+        write(client, UInt8[0x01])
+        buf = Vector{UInt8}(undef, 1)
+        server = HT.Server(handler = identity, read_header_timeout_ns = 60_000_000_000)
+        send_state = HT._H2SendWindowState()
+        states_lock = ReentrantLock()
+        states = Dict{UInt32, HT._H2ServerStreamState}(UInt32(1) => HT._H2ServerStreamState(UInt32(1)))
+        # While a block is open, each CONTINUATION read gets the block's deadline
+        # (here already passed), not a fresh 60 s read_header_timeout.
+        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, send_state, UInt32(1), Int64(1))
+        @test_throws Reseau.IOPoll.DeadlineExceededError readbytes!(conn, buf, 1)
+        # Outside a block, the open stream gets the read timeout (none here).
+        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, send_state, UInt32(0), Int64(1))
+        @test readbytes!(conn, buf, 1) == 1
+    finally
+        HTTP.@try_ignore NC.close(client)
+        HTTP.@try_ignore NC.close(conn)
+        HTTP.@try_ignore NC.close(listener)
+    end
+
+    # A header block split across frames still arrives under the timeout.
+    server = HT.serve!(request -> HT.Response(200, "ok"), "127.0.0.1", 0; listenany = true, read_header_timeout = 60)
+    address = HT.server_addr(server)
+    raw = nothing
+    try
+        raw, reader = _open_raw_h2_server_conn(address)
+        encoder = HT.Encoder()
+        block = HT.encode_header_block(encoder, HT.HeaderField[
+            HT.HeaderField(":method", "GET", false),
+            HT.HeaderField(":scheme", "http", false),
+            HT.HeaderField(":authority", address, false),
+            HT.HeaderField(":path", "/split", false),
+        ])
+        mid = cld(length(block), 2)
+        _write_frame_h2_server_raw!(raw::NC.Conn, HT.HeadersFrame(UInt32(1), true, false, block[1:mid]))
+        _write_frame_h2_server_raw!(raw::NC.Conn, HT.ContinuationFrame(UInt32(1), true, block[(mid + 1):end]))
+        @test _read_h2_server_text_response!(raw::NC.Conn, reader, HT.Decoder(), UInt32(1)) == "ok"
+    finally
+        raw === nothing || HTTP.@try_ignore NC.close(raw::NC.Conn)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
     end
 end
 
@@ -2362,14 +2744,83 @@ end
     end
 end
 
+@testset "HTTP/2 buffered responses over the peer's header list limit take no send credit" begin
+    # The head is checked before credit is taken for the first DATA frame;
+    # credit taken for a frame never sent was lost to the connection (16 KiB
+    # per refused response, until the connection's window was gone).
+    listener = NC.listen("tcp", "127.0.0.1:0")
+    client = NC.connect(NC.addr(listener))
+    server_conn = NC.accept(listener)
+    send_state = HT._H2SendWindowState()
+    lock(() -> send_state.peer_max_header_list_size = 200, send_state.state_lock)
+    HT._register_h2_send_window!(send_state, UInt32(1))
+    windows() = lock(() -> (send_state.conn_send_window, send_state.stream_send_window[UInt32(1)]), send_state.state_lock)
+    before = windows()
+    response = HT.Response(200, repeat("u", 70_000); headers = ["X-Large" => repeat("v", 500)])
+    err = try
+        HT._write_h2_response!(server_conn, ReentrantLock(), send_state, UInt32(1), HT.Request("GET", "/"), response)
+        nothing
+    catch e
+        e
+    end
+    try
+        @test HT._is_h2_peer_header_list_error(err)
+        @test windows() == before
+    finally
+        close(client)
+        close(server_conn)
+        close(listener)
+    end
+end
+
+@testset "HTTP/2 server's error GOAWAY reaches a client that keeps sending" begin
+    # A connection error ends with GOAWAY and a close. Closing a socket that still
+    # holds unread input resets the connection (RST instead of FIN), which drops
+    # any GOAWAY bytes not yet delivered, so the server half-closes and drains
+    # the input first: the client reads the GOAWAY and then EOF, not a reset.
+    server = HT.serve!(request -> HT.Response(200, "ok"), "127.0.0.1", 0; listenany = true)
+    address = HT.server_addr(server)
+    conn = nothing
+    try
+        conn, reader = _open_raw_h2_server_conn(address)
+        # A PING with a 7-byte payload is a connection error; 256 KiB of PINGs follow it.
+        bad_ping = UInt8[0x00, 0x00, 0x07, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
+        io = IOBuffer()
+        HT.write_frame!(io, HT.PingFrame(false, ntuple(UInt8, 8)))
+        pings = repeat(take!(io), 15_420)
+        writer = errormonitor(Threads.@spawn HTTP.@try_ignore _write_all_h2_server_raw!(conn::NC.Conn, vcat(bad_ping, pings)))
+        wait(writer)
+        frame_or_err = nothing
+        while true
+            frame_or_err = try
+                HT.read_frame!(reader)
+            catch err
+                err
+            end
+            (frame_or_err isa HT.GoAwayFrame || frame_or_err isa Exception) && break
+        end
+        @test frame_or_err isa HT.GoAwayFrame
+        frame_or_err isa HT.GoAwayFrame && @test (frame_or_err::HT.GoAwayFrame).error_code == UInt32(0x1)
+        after = try
+            HT.read_frame!(reader)
+        catch err
+            err
+        end
+        @test after isa HT.ParseError && occursin("EOF", sprint(showerror, after))
+    finally
+        conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+end
+
 @testset "HTTP/2 server resets a stream whose response cannot be sent" begin
     # The response headers exceed the client's SETTINGS_MAX_HEADER_LIST_SIZE.
     # The client must get RST_STREAM instead of waiting for a response forever.
-    started = Channel{Nothing}(1)
-    logger = Test.TestLogger()
+    # The limit is the client's choice, so nothing is logged.
+    logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
     server = Base.CoreLogging.with_logger(logger) do
         HT.serve!("127.0.0.1", 0; listenany = true) do request
-            put!(started, nothing)
             headers = HT.Headers()
             HT.setheader(headers, "X-Large", repeat("v", 500))
             return HT.Response(200, "unsent"; headers = headers)
@@ -2378,19 +2829,40 @@ end
     address = HT.server_addr(server)
     conn = nothing
     try
-        conn, reader = _open_raw_h2_server_conn(address; settings = Pair{UInt16, UInt32}[UInt16(0x6) => UInt32(100)])
+        conn, reader = _open_raw_h2_server_conn(address; settings = Pair{UInt16, UInt32}[UInt16(0x6) => UInt32(200)])
         _write_h2_server_request_headers!(conn::NC.Conn, HT.Encoder(), UInt32(1), address, "/too-large")
-        take!(started)
+        frame = _read_h2_server_frame_until!(conn::NC.Conn, reader, f -> f isa HT.RSTStreamFrame || f isa HT.HeadersFrame)
+        @test frame isa HT.RSTStreamFrame && (frame::HT.RSTStreamFrame).error_code == UInt32(0x2)
+        # The stream is reset after the error would have been logged.
+        @test isempty(logger.logs)
+    finally
+        conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+
+    # A stream handler's head over the limit resets the stream the same way.
+    logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
+    server = Base.CoreLogging.with_logger(logger) do
+        HT.listen!("127.0.0.1", 0; listenany = true) do stream
+            HT.setheader(stream, "X-Large", repeat("v", 500))
+            HT.startwrite(stream)
+            write(stream, "unsent")
+        end
+    end
+    address = HT.server_addr(server)
+    conn = nothing
+    try
+        conn, reader = _open_raw_h2_server_conn(address; settings = Pair{UInt16, UInt32}[UInt16(0x6) => UInt32(200)])
+        _write_h2_server_request_headers!(conn::NC.Conn, HT.Encoder(), UInt32(1), address, "/too-large")
+        frame = _read_h2_server_frame_until!(conn::NC.Conn, reader, f -> f isa HT.RSTStreamFrame || f isa HT.HeadersFrame)
+        @test frame isa HT.RSTStreamFrame && (frame::HT.RSTStreamFrame).error_code == UInt32(0x2)
+        # The handler task finishes before its error would be logged.
         tracked = only(HT._server_conns(server))
-        # Observe stream 1 finish on the server, not elapsed time.
         while HT._conn_state(tracked) != HT._ConnState.IDLE
             yield()
         end
-        # A PING ACK sent after the stream ended shows no reset preceded it.
-        _write_frame_h2_server_raw!(conn::NC.Conn, HT.PingFrame(false, ntuple(UInt8, 8)))
-        frame = _read_h2_server_frame_until!(conn::NC.Conn, reader, f -> f isa HT.RSTStreamFrame || f isa HT.PingFrame)
-        @test frame isa HT.RSTStreamFrame && (frame::HT.RSTStreamFrame).error_code == UInt32(0x2)
-        @test any(record -> record.level == Base.CoreLogging.Error, logger.logs)
+        @test isempty(logger.logs)
     finally
         conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
         HT.forceclose(server)
@@ -2675,6 +3147,98 @@ end
             HTTP.@try_ignore NC.close(conn::NC.Conn)
         end
     finally
+        HT.forceclose(server)
+        HTTP.@try_ignore wait(server.serve_task::Task)
+    end
+end
+
+# MadeYouReset (CVE-2025-8671): a client that forces the server to reset streams
+# itself — here by opening each with END_STREAM and a Content-Length it does not
+# fulfil, so the server resets it at dispatch before a handler starts and frees
+# the stream slot at once — is as abusive as the Rapid-Reset client that sends
+# RST_STREAM itself. The server must count these forced resets toward the same
+# budget and send GOAWAY(ENHANCE_YOUR_CALM).
+@testset "HTTP/2 server bounds server-forced stream resets (MadeYouReset)" begin
+    # `_note_h2_forced_reset!` trips the GOAWAY exactly past the budget, and only once.
+    control = HT._H2ServerConnControl()
+    listener = NC.listen("tcp", "127.0.0.1:0"; backlog = 1)
+    laddr = NC.addr(listener)::NC.SocketAddrV4
+    client = ND.connect("tcp", ND.join_host_port("127.0.0.1", Int(laddr.port)))
+    server_conn = NC.accept(listener)
+    reader = HT._ConnReader(client)
+    write_lock = ReentrantLock()
+    try
+        count = 0
+        # Budget 3: the fourth forced reset sends the GOAWAY.
+        for _ in 1:3
+            count = HT._note_h2_forced_reset!(server_conn, write_lock, control, count, 3, UInt32(9), Int64(0))
+        end
+        @test count == 3
+        @test !(@atomic control.goaway_sent)
+        count = HT._note_h2_forced_reset!(server_conn, write_lock, control, count, 3, UInt32(9), Int64(0))
+        @test count == 4
+        @test (@atomic control.goaway_sent)
+        @test (@atomic control.shutdown_requested)
+        goaway = HT.read_frame!(reader)
+        @test goaway isa HT.GoAwayFrame
+        @test (goaway::HT.GoAwayFrame).error_code == HT._H2_ERROR_ENHANCE_YOUR_CALM
+        # A second trip past the budget keeps `goaway_sent` set and writes nothing
+        # more: closing the server side then reading to EOF yields no extra frame.
+        count = HT._note_h2_forced_reset!(server_conn, write_lock, control, count, 3, UInt32(9), Int64(0))
+        @test count == 5
+        @test (@atomic control.goaway_sent)
+        HTTP.@try_ignore NC.close(server_conn)
+        @test isempty(read(client))
+    finally
+        HTTP.@try_ignore NC.close(client)
+        HTTP.@try_ignore NC.close(server_conn)
+        HTTP.@try_ignore NC.close(listener)
+    end
+
+    # Live server: a stream of Content-Length-mismatch requests (each reset at
+    # dispatch, no handler, slot freed at once) trips GOAWAY(ENHANCE_YOUR_CALM).
+    served = Threads.Atomic{Int}(0)
+    server = HT.serve!("127.0.0.1", 0; listenany = true, max_concurrent_streams = 2) do request
+        Threads.atomic_add!(served, 1)
+        return HT.Response(200, "ok"; proto_major = 2, proto_minor = 0)
+    end
+    address = HT.server_addr(server)
+    conn = nothing
+    try
+        conn, reader = _open_raw_h2_server_conn(address)
+        encoder = HT.Encoder()
+        # Budget = max_concurrent_streams (2) + 100 = 102; send more than that.
+        goaway = nothing
+        sid = UInt32(1)
+        for _ in 1:400
+            fields = HT.HeaderField[
+                HT.HeaderField(":method", "POST", false),
+                HT.HeaderField(":scheme", "http", false),
+                HT.HeaderField(":authority", address, false),
+                HT.HeaderField(":path", "/", false),
+                HT.HeaderField("content-length", "5", false),  # promises a body it never sends
+            ]
+            ok = try
+                _write_frame_h2_server_raw!(conn::NC.Conn, HT.HeadersFrame(sid, true, true, HT.encode_header_block(encoder, fields)))
+                true
+            catch
+                false
+            end
+            ok || break
+            sid += UInt32(2)
+        end
+        # The GOAWAY follows the per-stream RST_STREAMs (one per forced reset),
+        # more than `_read_h2_server_frame_until!` will scan, so read in a loop.
+        goaway = nothing
+        while goaway === nothing
+            frame = HT.read_frame!(reader)
+            frame isa HT.GoAwayFrame && (goaway = frame::HT.GoAwayFrame)
+        end
+        @test (goaway::HT.GoAwayFrame).error_code == HT._H2_ERROR_ENHANCE_YOUR_CALM
+        # No handler ever ran: the resets happened at dispatch.
+        @test served[] == 0
+    finally
+        conn === nothing || HTTP.@try_ignore NC.close(conn::NC.Conn)
         HT.forceclose(server)
         HTTP.@try_ignore wait(server.serve_task::Task)
     end
@@ -3028,4 +3592,64 @@ end
         HT.forceclose(server)
         HTTP.@try_ignore wait(server.serve_task::Task)
     end
+end
+
+@testset "HTTP/2 server does not pass a reset request to a handler as complete" begin
+    # The client sends part of a body without a Content-Length and resets the
+    # stream, all in one write, so the server reads the reset before the
+    # handler reads the body.
+    logger = Test.TestLogger()
+    request_bodies = Channel{String}(1)
+    stream_reads = Channel{Any}(1)
+    request_server, stream_server = Base.CoreLogging.with_logger(logger) do
+        return (
+            HT.serve!("127.0.0.1", 0; listenany = true) do request
+                put!(request_bodies, String(copy(request.body)))
+                return HT.Response(200, "ok")
+            end,
+            HT.listen!("127.0.0.1", 0; listenany = true) do stream
+                HT.startread(stream)
+                put!(stream_reads, try
+                    String(read(stream))
+                catch err
+                    err
+                end)
+            end,
+        )
+    end
+    try
+        for server in (request_server, stream_server)
+            address = HT.server_addr(server)
+            conn, reader = _open_raw_h2_server_conn(address)
+            try
+                fields = HT.HeaderField[
+                    HT.HeaderField(":method", "POST", false),
+                    HT.HeaderField(":scheme", "http", false),
+                    HT.HeaderField(":authority", address, false),
+                    HT.HeaderField(":path", "/upload", false),
+                ]
+                io = IOBuffer()
+                HT.write_frame!(io, HT.HeadersFrame(UInt32(1), false, true, HT.encode_header_block(HT.Encoder(), fields)))
+                HT.write_frame!(io, HT.DataFrame(UInt32(1), false, collect(codeunits("partial")), 0))
+                HT.write_frame!(io, HT.RSTStreamFrame(UInt32(1), UInt32(0x8)))
+                HT.write_frame!(io, HT.PingFrame(false, ntuple(UInt8, 8)))
+                _write_all_h2_server_raw!(conn, take!(io))
+                # The ACK shows the server has read the reset; the stream is gone
+                # once its handler, if any, has returned.
+                _read_h2_server_frame_until!(conn, reader, f -> f isa HT.PingFrame && (f::HT.PingFrame).ack)
+                tracked = only(HT._server_conns(server))
+                while HT._conn_state(tracked) != HT._ConnState.IDLE
+                    yield()
+                end
+            finally
+                HTTP.@try_ignore NC.close(conn)
+            end
+        end
+    finally
+        close(request_server)
+        close(stream_server)
+    end
+    @test !isready(request_bodies)
+    @test isready(stream_reads) && take!(stream_reads) isa HT.ProtocolError
+    @test isempty(filter(record -> record.level >= Base.CoreLogging.Warn, logger.logs))
 end

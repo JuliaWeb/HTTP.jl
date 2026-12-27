@@ -17,10 +17,11 @@ using UUIDs
 
 A multipart request body. `parts` is a collection of `name => value` pairs. An
 `IO` value is streamed (an open file is sent with its file name, and a
-[`Multipart`](@ref) with its own name and content type); any other value is
-sent as `string(value)`. `type = :mixed` builds a `multipart/mixed` body
-instead of `multipart/form-data`. A request with a `Form` body gets the
-matching `Content-Type` header from [`content_type`](@ref).
+[`Multipart`](@ref) with its own name and content type), an
+`AbstractVector{UInt8}` value such as `read(path)` is sent as its bytes, and
+any other value is sent as `string(value)`. `type = :mixed` builds a
+`multipart/mixed` body instead of `multipart/form-data`. A request with a
+`Form` body gets the matching `Content-Type` header from [`content_type`](@ref).
 """
 mutable struct Form <: IO
     data::Vector{IO}
@@ -124,15 +125,14 @@ function Form(d; boundary=_default_form_boundary(), type::Symbol=:formdata)
     for (i, (k, v)) in enumerate(d)
         write(io, (i == 1 ? "" : "\r\n") * "--" * boundary * "\r\n")
         type == :mixed || write(io, "Content-Disposition: form-data; name=\"", _escape_multipart_quoted(string(k)), "\"")
+        writemultipartheader(io, v, type)
         if isa(v, IO)
-            writemultipartheader(io, v, type)
             seekstart(io)
             push!(data, io)
             push!(data, v)
             io = IOBuffer()
         else
-            write(io, "\r\n\r\n")
-            write(io, string(v))
+            write(io, v isa AbstractVector{UInt8} ? v : string(v))
         end
     end
     write(io, "\r\n--" * boundary * "--" * "\r\n")
@@ -151,7 +151,8 @@ function writemultipartheader(io::IOBuffer, stream::IOStream, type::Symbol=:form
     return nothing
 end
 
-function writemultipartheader(io::IOBuffer, stream::IO, type::Symbol=:formdata)
+# A value with no headers of its own: a plain value, or an IO other than a file or a Multipart.
+function writemultipartheader(io::IOBuffer, value, type::Symbol=:formdata)
     # :formdata: close the "Content-Disposition: …" line opened by the caller, then blank line
     # :mixed: caller wrote nothing, so only the blank line ending the empty headers section
     write(io, type == :mixed ? "\r\n" : "\r\n\r\n")
@@ -275,39 +276,54 @@ function _byte_buffers_eq(a::AbstractVector{UInt8}, i::Int, j::Int, b)::Bool
     return true
 end
 
+# Bytes the multipart scans read between GC safepoints. The scans allocate
+# nothing, so they reach no safepoint on their own, and a collection another
+# thread requests would wait for the whole scan of a large body.
+const _MULTIPART_SCAN_WINDOW = 1 << 16
+
 function find_multipart_boundary(bytes::AbstractVector{UInt8}, boundary_delimiter::AbstractVector{UInt8}; start::Int=1)
     i = start
     end_index = i + length(boundary_delimiter) + 1
     while end_index <= length(bytes)
-        if bytes[i] == _DASH_BYTE && bytes[i+1] == _DASH_BYTE && _byte_buffers_eq(bytes, i + 2, end_index, boundary_delimiter)
-            if i > 1
-                (i == 2 || bytes[i-2] != _CR_BYTE || bytes[i-1] != _LF_BYTE) && error("boundary delimiter found, but it was not the start of a line")
-                i -= 2
+        window_end = min(length(bytes), end_index + _MULTIPART_SCAN_WINDOW)
+        while end_index <= window_end
+            if bytes[i] == _DASH_BYTE && bytes[i+1] == _DASH_BYTE && _byte_buffers_eq(bytes, i + 2, end_index, boundary_delimiter)
+                if i > 1
+                    (i == 2 || bytes[i-2] != _CR_BYTE || bytes[i-1] != _LF_BYTE) && error("boundary delimiter found, but it was not the start of a line")
+                    i -= 2
+                end
+                end_index < length(bytes) - 1 || error("boundary delimiter found, but did not end with new line")
+                terminating = bytes[end_index+1] == _DASH_BYTE && bytes[end_index+2] == _DASH_BYTE
+                terminating && (end_index += 2)
+                while end_index < length(bytes) && (bytes[end_index+1] in (_HTAB_BYTE, _SPACE_BYTE))
+                    end_index += 1
+                    (end_index & (_MULTIPART_SCAN_WINDOW - 1)) == 0 && GC.safepoint()
+                end
+                newline_end = end_index < length(bytes) - 1 &&
+                              bytes[end_index+1] == _CR_BYTE &&
+                              bytes[end_index+2] == _LF_BYTE
+                newline_end || error("boundary delimiter found, but did not end with new line")
+                end_index += 2
+                return terminating, i, end_index
             end
-            end_index < length(bytes) - 1 || error("boundary delimiter found, but did not end with new line")
-            terminating = bytes[end_index+1] == _DASH_BYTE && bytes[end_index+2] == _DASH_BYTE
-            terminating && (end_index += 2)
-            while end_index < length(bytes) && (bytes[end_index+1] in (_HTAB_BYTE, _SPACE_BYTE))
-                end_index += 1
-            end
-            newline_end = end_index < length(bytes) - 1 &&
-                          bytes[end_index+1] == _CR_BYTE &&
-                          bytes[end_index+2] == _LF_BYTE
-            newline_end || error("boundary delimiter found, but did not end with new line")
-            end_index += 2
-            return terminating, i, end_index
+            i += 1
+            end_index += 1
         end
-        i += 1
-        end_index += 1
+        GC.safepoint()
     end
     error("boundary delimiter not found")
 end
 
-function find_multipart_boundaries(bytes::AbstractVector{UInt8}, boundary::AbstractVector{UInt8}; start::Int=1)
+# The default `max_parts` of the multipart parsers, as in Go's mime/multipart.
+const _DEFAULT_MULTIPART_MAX_PARTS = 1000
+
+function find_multipart_boundaries(bytes::AbstractVector{UInt8}, boundary::AbstractVector{UInt8}; start::Int=1, max_parts::Integer=0)
     idxs = Tuple{Int,Int}[]
     while true
         terminating, i, end_index = find_multipart_boundary(bytes, boundary; start=start)
         push!(idxs, (i, end_index))
+        # n delimiters enclose n - 1 parts; stop scanning as soon as there are too many.
+        max_parts > 0 && length(idxs) - 1 > max_parts && error("multipart body has more than max_parts = $(Int(max_parts)) parts")
         terminating && break
         start = end_index + 1
     end
@@ -315,14 +331,21 @@ function find_multipart_boundaries(bytes::AbstractVector{UInt8}, boundary::Abstr
 end
 
 function find_header_boundary(bytes::AbstractVector{UInt8})
-    length(_CRLFCRLF) > length(bytes) && return nothing
+    # A part with no headers starts with the blank line that ends its empty header section.
+    length(bytes) >= 2 && bytes[1] == _CR_BYTE && bytes[2] == _LF_BYTE && return 1, 2
+    # A part too short to hold the separator, such as an empty one, has none.
+    length(_CRLFCRLF) > length(bytes) && error("no delimiter found separating header from multipart body")
     l = length(bytes) - length(_CRLFCRLF) + 1
     i = 1
     end_index = length(_CRLFCRLF)
     while i <= l
-        _byte_buffers_eq(bytes, i, end_index, _CRLFCRLF) && return 1, end_index
-        i += 1
-        end_index += 1
+        window_end = min(l, i + _MULTIPART_SCAN_WINDOW)
+        while i <= window_end
+            _byte_buffers_eq(bytes, i, end_index, _CRLFCRLF) && return 1, end_index
+            i += 1
+            end_index += 1
+        end
+        GC.safepoint()
     end
     error("no delimiter found separating header from multipart body")
 end
@@ -381,14 +404,14 @@ end
 # or a value without a boundary.
 function _multipart_subtype_and_boundary(content_type::AbstractString)::Union{Nothing,Tuple{String,String}}
     fields = split(content_type, ';')
-    media_type = lowercase(strip(fields[1]))
+    media_type = _ascii_lowercase_string(_strip_ows(fields[1]))
     startswith(media_type, "multipart/") || return nothing
     subtype = String(SubString(media_type, ncodeunits("multipart/") + 1))
     for field in Iterators.drop(fields, 1)
         eq = findfirst(==('='), field)
         eq === nothing && continue
-        lowercase(strip(SubString(field, firstindex(field), prevind(field, eq)))) == "boundary" || continue
-        value = strip(SubString(field, nextind(field, eq)))
+        _ascii_equal_fold(_strip_ows(SubString(field, firstindex(field), prevind(field, eq))), "boundary") || continue
+        value = _strip_ows(SubString(field, nextind(field, eq)))
         if length(value) >= 2 && startswith(value, '"') && endswith(value, '"')
             value = replace(SubString(value, nextind(value, firstindex(value)), prevind(value, lastindex(value))), r"\\(.)" => s"\1")
         end
@@ -400,9 +423,14 @@ function _multipart_subtype_and_boundary(content_type::AbstractString)::Union{No
     return nothing
 end
 
-function parse_multipart_body(body::AbstractVector{UInt8}, boundary::AbstractString; require_contentdisposition::Bool=true)::Vector{Multipart}
+function parse_multipart_body(
+    body::AbstractVector{UInt8},
+    boundary::AbstractString;
+    require_contentdisposition::Bool=true,
+    max_parts::Integer=_DEFAULT_MULTIPART_MAX_PARTS,
+)::Vector{Multipart}
     multiparts = Multipart[]
-    idxs = find_multipart_boundaries(body, collect(codeunits(boundary)))
+    idxs = find_multipart_boundaries(body, collect(codeunits(boundary)); max_parts=max_parts)
     length(idxs) > 1 || return multiparts
     for i in 1:(length(idxs)-1)
         chunk = view(body, idxs[i][2]+1:idxs[i+1][1]-1)
@@ -413,8 +441,8 @@ function parse_multipart_body(body::AbstractVector{UInt8}, boundary::AbstractStr
 end
 
 """
-    parse_multipart_form(content_type_header, body) -> Union{Vector{Multipart}, Nothing}
-    parse_multipart_form(message) -> Union{Vector{Multipart}, Nothing}
+    parse_multipart_form(content_type_header, body; max_parts=1000) -> Union{Vector{Multipart}, Nothing}
+    parse_multipart_form(message; max_parts=1000) -> Union{Vector{Multipart}, Nothing}
 
 Parse a `multipart/form-data` body, using the boundary in
 `content_type_header`. The `message` form reads the `Content-Type` header and
@@ -422,7 +450,12 @@ body of a `Request` or `Response`, such as the request in a `serve!` handler.
 
 Returns `nothing` when the content type is not `multipart/form-data` or there
 is no body. Each [`Multipart`](@ref) has the part's `name`, `filename` (or
-`nothing`), `contenttype`, and its content as the `IO` `data`.
+`nothing`), `contenttype`, and its content as the `IO` `data`. A body with
+more than `max_parts` parts throws an error; `max_parts = 0` removes the limit.
+
+A part without a `Content-Disposition: form-data` header, or whose header has
+no `name`, is skipped, as Go's `mime/multipart` skips it. A part with an empty
+name, `name=""`, is kept.
 
 # Examples
 ```jldoctest
@@ -463,20 +496,21 @@ end
 """
 function parse_multipart_form(
     content_type_header::Union{String,Nothing},
-    body::Union{AbstractVector{UInt8},Nothing},
+    body::Union{AbstractVector{UInt8},Nothing};
+    max_parts::Integer=_DEFAULT_MULTIPART_MAX_PARTS,
 )::Union{Vector{Multipart},Nothing}
     (content_type_header === nothing || body === nothing) && return nothing
     parsed = _multipart_subtype_and_boundary(content_type_header)
     (parsed === nothing || parsed[1] != "form-data") && return nothing
-    return parse_multipart_body(body, parsed[2])
+    return parse_multipart_body(body, parsed[2]; max_parts=max_parts)
 end
 
-function parse_multipart_form(message::Union{Request,Response})::Union{Vector{Multipart},Nothing}
+function parse_multipart_form(message::Union{Request,Response}; max_parts::Integer=_DEFAULT_MULTIPART_MAX_PARTS)::Union{Vector{Multipart},Nothing}
     ct = header(message, "Content-Type")
     isempty(ct) && return nothing
     bytes = _message_body_bytes(message.body)
     bytes === nothing && return nothing
-    return parse_multipart_form(ct, bytes)
+    return parse_multipart_form(ct, bytes; max_parts=max_parts)
 end
 
 @inline _message_body_bytes(::EmptyBody) = nothing
@@ -489,20 +523,26 @@ end
 @inline _message_body_bytes(::AbstractBody) = nothing
 
 """
-    parse_multipart(content_type_header, body, required_type=nothing) -> Union{Vector{Multipart}, Nothing}
-    parse_multipart(message, required_type=nothing) -> Union{Vector{Multipart}, Nothing}
+    parse_multipart(content_type_header, body, required_type=nothing; max_parts=1000) -> Union{Vector{Multipart}, Nothing}
+    parse_multipart(message, required_type=nothing; max_parts=1000) -> Union{Vector{Multipart}, Nothing}
 
 Parse a multipart body of any subtype, such as `multipart/form-data` or
 `multipart/mixed`, using the boundary in `content_type_header`. The `message`
 form reads the header and body of a `Request` or `Response`.
 
 `required_type` (`:formdata` or `:mixed`) accepts only that subtype. Returns
-`nothing` when the content type does not match or there is no body.
+`nothing` when the content type does not match or there is no body. A body
+with more than `max_parts` parts throws an error; `max_parts = 0` removes the
+limit.
+
+For `multipart/form-data`, parts without a name are skipped, as in
+[`parse_multipart_form`](@ref).
 """
 function parse_multipart(
     content_type_header::Union{String,Nothing},
     body::Union{AbstractVector{UInt8},Nothing},
-    required_type::Union{Symbol,Nothing}=nothing,
+    required_type::Union{Symbol,Nothing}=nothing;
+    max_parts::Integer=_DEFAULT_MULTIPART_MAX_PARTS,
 )::Union{Vector{Multipart},Nothing}
     (content_type_header === nothing || body === nothing) && return nothing
     parsed = _multipart_subtype_and_boundary(content_type_header)
@@ -511,24 +551,32 @@ function parse_multipart(
     # Compare as strings: a Symbol made from the sender's subtype is never freed.
     type = replace(subtype, '-' => "")
     required_type !== nothing && String(required_type) != type && return nothing
-    return parse_multipart_body(body, boundary_delimiter; require_contentdisposition=(type == "formdata"))
+    return parse_multipart_body(body, boundary_delimiter; require_contentdisposition=(type == "formdata"), max_parts=max_parts)
 end
 
-function parse_multipart(message::Union{Request,Response}, required_type::Union{Symbol,Nothing}=nothing)::Union{Vector{Multipart},Nothing}
+function parse_multipart(
+    message::Union{Request,Response},
+    required_type::Union{Symbol,Nothing}=nothing;
+    max_parts::Integer=_DEFAULT_MULTIPART_MAX_PARTS,
+)::Union{Vector{Multipart},Nothing}
     ct = header(message, "Content-Type")
     isempty(ct) && return nothing
     bytes = _message_body_bytes(message.body)
     bytes === nothing && return nothing
-    return parse_multipart(ct, bytes, required_type)
+    return parse_multipart(ct, bytes, required_type; max_parts=max_parts)
 end
 
 """
-    parse_multipart_mixed(content_type_header, body) -> Union{Vector{Multipart}, Nothing}
-    parse_multipart_mixed(message) -> Union{Vector{Multipart}, Nothing}
+    parse_multipart_mixed(content_type_header, body; max_parts=1000) -> Union{Vector{Multipart}, Nothing}
+    parse_multipart_mixed(message; max_parts=1000) -> Union{Vector{Multipart}, Nothing}
 
 Parse a `multipart/mixed` body; see [`parse_multipart`](@ref).
 """
-parse_multipart_mixed(content_type_header::Union{String,Nothing}, body::Union{AbstractVector{UInt8},Nothing}) =
-    parse_multipart(content_type_header, body, :mixed)
+parse_multipart_mixed(
+    content_type_header::Union{String,Nothing},
+    body::Union{AbstractVector{UInt8},Nothing};
+    max_parts::Integer=_DEFAULT_MULTIPART_MAX_PARTS,
+) = parse_multipart(content_type_header, body, :mixed; max_parts=max_parts)
 
-parse_multipart_mixed(message::Union{Request,Response}) = parse_multipart(message, :mixed)
+parse_multipart_mixed(message::Union{Request,Response}; max_parts::Integer=_DEFAULT_MULTIPART_MAX_PARTS) =
+    parse_multipart(message, :mixed; max_parts=max_parts)

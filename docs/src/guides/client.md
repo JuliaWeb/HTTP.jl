@@ -77,8 +77,12 @@ you:
 HTTP.post("https://example.com/login", [], Dict("user" => "alice", "pw" => "s3cret"))
 ```
 
-Use [`HTTP.Form`](@ref) for `multipart/form-data`, such as file uploads. An open
-file is sent with its file name:
+A vector value sends its field once for each element, so
+`Dict("tag" => ["a", "b"])` is sent as `tag=a&tag=b`.
+
+Use [`HTTP.Form`](@ref) for `multipart/form-data`, such as file uploads. A byte
+vector such as `read(path)` is sent as its bytes, and an open file is also sent
+with its file name:
 
 ```julia
 open("upload.bin") do file
@@ -101,8 +105,8 @@ HTTP.query(
 
 ## Query Parameters
 
-The `query` keyword URL-encodes a `Dict`, `NamedTuple`, or vector of pairs and
-appends it to the URL's query string:
+The `query` keyword URL-encodes a `Dict`, `NamedTuple`, `Pair`, or vector of
+pairs and appends it to the URL's query string:
 
 ```julia
 HTTP.get("https://example.com/search"; query = Dict("page" => 2, "limit" => 10))
@@ -115,6 +119,9 @@ A `Dict` has no order. Use a vector of pairs to fix the order or to repeat a key
 HTTP.get("https://example.com/search"; query = ["tag" => "a", "tag" => "b"])
 # GET /search?tag=a&tag=b
 ```
+
+A vector value also repeats its key, so `query = Dict("tag" => ["a", "b"])`
+sends the same query. An empty vector sends nothing.
 
 `query` adds to a query string that is already in the URL:
 
@@ -292,9 +299,22 @@ hold:
 
 Retries wait a random, exponentially growing delay, or the delay that a 429 or
 503 response asks for in its `Retry-After` header, up to 20 seconds. Pass
-`retry = false` to turn retries off. Each `Transport` also has a
+`retry = false` to disable this retry policy. Each `Transport` also has a
 [`HTTP.RetryBucket`](@ref) that limits how many retries a burst of failures can
 trigger.
+
+A reused connection can close just as a request starts. The client handles
+this separately from the retry policy, even with `retry = false`. If the
+connection drops before a response, the server may already have processed the
+request. Only the idempotent methods listed above with replayable bodies can
+be resent in that case. An idempotency key alone does not qualify a `POST`.
+
+On HTTP/2 the client can also resend any method if the connection stopped
+accepting streams before the request started, or if the server's `GOAWAY`
+says it did not process that stream. In the first case the body is untouched.
+In the second case the body must be replayable. The HTTP/2 pool tries a
+fresh connection at most once per attempt. Any further failure goes to
+the retry policy.
 
 Pass `retry_if` to make your own decision:
 

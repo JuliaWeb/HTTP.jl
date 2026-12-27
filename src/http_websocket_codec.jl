@@ -18,7 +18,7 @@ ws_is_data_frame(opcode::WsOpcode.T)::Bool = return ws_is_data_frame(UInt8(opcod
 ws_is_control_frame(opcode::UInt8)::Bool = return opcode >= 0x08
 ws_is_control_frame(opcode::WsOpcode.T)::Bool = return ws_is_control_frame(UInt8(opcode))
 
-const WS_MAX_PAYLOAD_LENGTH = UInt64(0x7fffffffffffffff)
+const WS_MAX_PAYLOAD_LENGTH = UInt64(typemax(Int))
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 # RFC 6455 §5.3 requires the client frame masking key to be derived from a strong
@@ -280,7 +280,9 @@ end
     throw(WebSocketInvalidPayloadError(String(message)))
 end
 
-function ws_decoder_process!(f::Union{Nothing,Function}, dec::WsDecoder, data::AbstractVector{UInt8}, datalen::Int=lastindex(data); on_frame_header=nothing)::Vector{WsFrame{Vector{UInt8}}}
+# `f::F`: Julia does not specialize on a function that a method only passes along,
+# and `juliac --trim` cannot resolve calls made with the unspecialized `Function`.
+function ws_decoder_process!(f::F, dec::WsDecoder, data::AbstractVector{UInt8}, datalen::Int=lastindex(data); on_frame_header=nothing)::Vector{WsFrame{Vector{UInt8}}} where {F<:Union{Nothing,Function}}
     frames = dec.frames_scratch
     empty!(frames)
     pos = firstindex(data)
@@ -660,7 +662,7 @@ function (g::_WsMaxLengthGuard)(opcode::UInt8, fin::Bool, payload_length::UInt64
     return nothing
 end
 
-function ws_on_incoming_data!(f::Union{Nothing,Function}, ws::WSConn, data::AbstractVector{UInt8}, datalen::Int=lastindex(data))::Vector{WsFrame{Vector{UInt8}}}
+function ws_on_incoming_data!(f::F, ws::WSConn, data::AbstractVector{UInt8}, datalen::Int=lastindex(data))::Vector{WsFrame{Vector{UInt8}}} where {F<:Union{Nothing,Function}}
     frames = if ws.max_incoming_payload_length > 0
         ws_decoder_process!(
             f,
@@ -735,7 +737,7 @@ function ws_compute_accept_key(key::AbstractString)::String
 end
 
 function _ws_valid_handshake_key(key::AbstractString)::Bool
-    stripped = strip(String(key))
+    stripped = _strip_ows(String(key))
     isempty(stripped) && return false
     decoded = try
         Base64.base64decode(stripped)
@@ -747,12 +749,12 @@ end
 
 @inline function _ws_header_value_has_token(value::AbstractString, token::AbstractString, case_sensitive::Bool=false)::Bool
     for part in eachsplit(value, ',')
-        trimmed = strip(part)
+        trimmed = _strip_ows(part)
         isempty(trimmed) && continue
         if case_sensitive
             trimmed == token && return true
         else
-            lowercase(trimmed) == lowercase(token) && return true
+            _ascii_equal_fold(trimmed, token) && return true
         end
     end
     return false
@@ -774,14 +776,14 @@ function ws_is_websocket_request(request::Request)::Bool
     ws_get_request_sec_websocket_key(request) === nothing && return false
     version = header(request.headers, "Sec-WebSocket-Version", nothing)
     version === nothing && return false
-    strip(version) == "13" || return false
+    _strip_ows(version) == "13" || return false
     return true
 end
 
 function ws_get_request_sec_websocket_key(request::Request)::Union{Nothing,String}
     key = header(request.headers, "Sec-WebSocket-Key", nothing)
     key === nothing && return nothing
-    stripped = strip(key)
+    stripped = _strip_ows(key)
     _ws_valid_handshake_key(stripped) || return nothing
     return stripped
 end
@@ -792,7 +794,7 @@ function ws_select_subprotocol(request::Request, server_protocols::AbstractVecto
     requested = String[]
     for value in values
         for part in eachsplit(value, ',')
-            trimmed = strip(part)
+            trimmed = _strip_ows(part)
             isempty(trimmed) && continue
             push!(requested, String(trimmed))
         end

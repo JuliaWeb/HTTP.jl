@@ -22,9 +22,9 @@ const HT = HTTP
             @test HT._fast_lowercase(s) == lowercase(s)
             @test HT._fast_uppercase(s) == uppercase(s)
         else
-            # Base rejects invalid UTF-8, and so do these.
-            @test_throws Base.InvalidCharError HT._fast_lowercase(s)
-            @test_throws Base.InvalidCharError HT._fast_uppercase(s)
+            # Base throws on invalid UTF-8, which peers can send; fold ASCII only.
+            @test HT._fast_lowercase(s) == "a\xffb"
+            @test HT._fast_uppercase(s) == "A\xffB"
         end
         @test HT._ascii_lowercase_string(s) == String(map(c -> isascii(c) ? lowercase(c) : c, collect(s)))
         @test HT.canonical_header_key(s) == canonical_reference(s)
@@ -39,6 +39,37 @@ const HT = HTTP
     @test minimum(@allocated(lower_name()) for _ in 1:3) < 32
     @test minimum(@allocated(canonical_name()) for _ in 1:3) < 32
     @test minimum(@allocated(method()) for _ in 1:3) < 32
+end
+
+@testset "Header text that is not UTF-8 is compared and shown without throwing" begin
+    bad = "\xff"
+    @test HT._response_content_encoding(HT.Headers(["Content-Encoding" => "gzip$(bad)"]), nothing) === nothing
+    @test HT._response_content_encoding(HT.Headers(["Content-Encoding" => "GZIP"]), nothing) === :gzip
+    @test HT._multipart_subtype_and_boundary("multipart/form-data$(bad); boundary=x") == ("form-data$(bad)", "x")
+    @test HT._multipart_subtype_and_boundary("Multipart/Form-Data; Boundary$(bad)=x") === nothing
+    @test !HT.WebSockets._ws_header_value_has_token("up$(bad)grade", "upgrade")
+    @test HT.WebSockets._ws_header_value_has_token("x$(bad), Upgrade", "upgrade")
+    @test HT.WebSockets._response_has_token(HT.Headers(["Upgrade" => "web$(bad)socket, WebSocket"]), "Upgrade", "websocket")
+    @test HT.WebSockets._pmce_parse_extension_header("Permessage-Deflate$(bad); A$(bad)=1") ==
+          [("permessage-deflate$(bad)", Dict("a$(bad)" => "1"))]
+    @test HT._escape_terminal_control_chars("a$(bad)\e") == "a\\xFF\\e"
+    @test sprint(show, HT.Response(200; reason = "R$(bad)")) == "Response(HTTP.Response 200 R\\xFF, 0 headers, no body)"
+    # Overlong UTF-8: Base `strip`, `isspace`, and `tryparse(Int, _)` throw on it.
+    long = "\xe0\x8f\x88"
+    @test HT._strip_ows(" \ta$(long) \t") == "a$(long)"
+    @test HT._strip_ows(" \t ") == ""
+    @test [(c.name, c.value) for c in HT.Cookies.readsetcookies(HT.Headers(["Set-Cookie" => "a=b; Max-Age=$(long)", "Set-Cookie" => "$(long)"]))] == [("a", "b")]
+    @test isempty(HT.Cookies.readcookies(HT.Headers(["Cookie" => "$(long)=1"]), ""))
+    @test HT._response_content_encoding(HT.Headers(["Content-Encoding" => "$(long)gzip"]), nothing) === nothing
+    @test HT._keepalive_timeout_hint_ns(HT.Headers(["Keep-Alive" => "timeout=$(long)"])) == -1
+    @test HT._parse_retry_after_delay_ns("$(long)") === nothing
+    @test HT._parse_sse_retry("$(long)") === nothing
+    @test HT._parse_single_range("bytes=0-$(long)", Int64(10)) === :invalid
+    @test HT._parse_http_date("$(long)") === nothing
+    @test HT._multipart_subtype_and_boundary("multipart/form-data; boundary=$(long)") == ("form-data", "$(long)")
+    @test HT.WebSockets._pmce_parse_window_bits("$(long)") === nothing
+    @test !HT.WebSockets._ws_valid_handshake_key("$(long)")
+    @test occursin("<x$(bad)-compressed", sprint(show, MIME"text/plain"(), HT.Response(200, ["Content-Encoding" => "x$(bad)"]; body = "hi")))
 end
 
 @testset "HTTP core headers" begin
@@ -209,6 +240,11 @@ end
     @test collect(HT.mkheaders(["X-Dup" => "a", "X-Dup" => "b", "X-Dup" => "c"])) ==
           ["X-Dup" => "a,b,c"]
     @test collect(HT.mkheaders(Dict("X-Dup" => ["a", "b"]))) == ["X-Dup" => "a,b"]
+    plain_pairs = ["X-A" => "1", "X-B" => "2"]
+    adopted = HT.mkheaders(plain_pairs)
+    @test collect(adopted) == ["X-A" => "1", "X-B" => "2"]
+    push!(plain_pairs, "X-C" => "3")
+    @test collect(adopted) == ["X-A" => "1", "X-B" => "2"]
 
     # Non-adjacent duplicates are NOT merged: appendheader only ever merges
     # into the immediately preceding entry.
@@ -271,6 +307,9 @@ end
 
 @testset "HTTP core request context" begin
     ctx = HT.RequestContext()
+    @test (@atomic :acquire ctx.cancel_callbacks) === nothing
+    HT._remove_cancel_callback!(ctx, () -> nothing)
+    @test (@atomic :acquire ctx.cancel_callbacks) === nothing
     @test !HT.canceled(ctx)
     @test !HT.expired(ctx)
     @test !haskey(ctx, :route)
@@ -289,6 +328,27 @@ end
     @test HT.expired(ctx)
     HT.cancel!(ctx; message = "manual")
     @test HT.canceled(ctx)
+end
+
+@testset "callbacks run once when registration races with cancellation" begin
+    ctx = HT.RequestContext()
+    start = Base.Event()
+    calls = [Threads.Atomic{Int}(0) for _ in 1:16]
+    @sync begin
+        for counter in calls
+            Threads.@spawn begin
+                wait(start)
+                HT._on_cancel!(ctx, () -> Threads.atomic_add!(counter, 1))
+            end
+        end
+        Threads.@spawn begin
+            wait(start)
+            HT.cancel!(ctx)
+        end
+        notify(start)
+    end
+    HT.cancel!(ctx)
+    @test all(counter -> counter[] == 1, calls)
 end
 
 @testset "HTTP core bodies" begin
@@ -762,4 +822,77 @@ end
         HT.write_response!(wire, response)
         @test endswith(String(take!(wire)), "\r\n\r\n")
     end
+end
+
+@testset "deadline watch wakes waits whose deadline passed" begin
+    watch = HT._DeadlineWatch()
+    near = Threads.Condition()
+    far = Threads.Condition()
+    far_task = errormonitor(Threads.@spawn lock(() -> HT._wait_until!(watch, far, typemax(Int64)), far))
+    while !istaskdone(far_task) && lock(() -> isempty(watch.conds), watch.lock)
+        yield()
+    end
+    # An absolute deadline that has passed: the watcher wakes this wait, keeps
+    # the far one, and re-arms for it.
+    lock(() -> HT._wait_until!(watch, near, Int64(1)), near)
+    lock(watch.lock)
+    try
+        @test watch.deadlines == [typemax(Int64)]
+        @test watch.armed_ns == typemax(Int64)
+        @test watch.timer !== nothing
+    finally
+        unlock(watch.lock)
+    end
+    # Events too.
+    HT._wait_until!(watch, Threads.Event(), Int64(1))
+    # Closing the watch wakes the far wait and ends the watcher.
+    HT._close_deadline_watch!(watch)
+    fetch(far_task)
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
+    # A wait that starts on a closed watch still ends at its deadline: it starts
+    # a new watcher, which ends with it.
+    HT._close_deadline_watch!(watch)
+    lock(() -> HT._wait_until!(watch, near, Int64(1)), near)
+    HT._wait_until!(watch, Threads.Event(), Int64(1))
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    @test lock(() -> isempty(watch.conds) && !watch.wake_all, watch.lock)
+end
+
+@testset "deadline watch wakes every wait when its watcher fails" begin
+    watch = HT._DeadlineWatch()
+    far = Threads.Condition()
+    far_task = errormonitor(Threads.@spawn lock(() -> HT._wait_until!(watch, far, typemax(Int64)), far))
+    while !istaskdone(far_task) && lock(() -> isempty(watch.conds), watch.lock)
+        yield()
+    end
+    # Break the registration table, so the watcher's next round throws while it
+    # holds the watch lock, then fire its timer.
+    lock(watch.lock)
+    try
+        empty!(watch.deadlines)
+        @test Reseau.IOPoll.schedule_timer!(watch.timer::Reseau.IOPoll.TimerState, Int64(1))
+    finally
+        unlock(watch.lock)
+    end
+    # The failing watcher wakes the wait and leaves the watch without a watcher.
+    fetch(far_task)
+    while lock(() -> watch.timer !== nothing, watch.lock)
+        yield()
+    end
+    lock(watch.lock)
+    try
+        @test isempty(watch.conds)
+        @test isempty(watch.deadlines)
+        @test watch.armed_ns == 0
+    finally
+        unlock(watch.lock)
+    end
+    # Later waits get a new watcher and still end at their deadline.
+    lock(() -> HT._wait_until!(watch, far, Int64(1)), far)
+    @test lock(() -> isempty(watch.conds), watch.lock)
 end

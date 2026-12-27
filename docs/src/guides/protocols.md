@@ -53,10 +53,16 @@ ws = HTTP.WebSockets.open(io; target = "/echo", host = "example.com")
 
 ### Limits and timeouts
 
-`maxframesize` limits the size of one incoming frame, and `maxfragmentation`
-the number of frames in one message. They default to 16 MiB and 1024 on clients
-and servers; pass larger values if your protocol needs them. A peer that goes
-over a limit gets a close frame with status 1009.
+`maxframesize` limits both the payload of each incoming frame and the total
+payload of a fragmented message. For example, with the default 16 MiB limit,
+two 8 MiB fragments fit in one message. A third fragment with any more data
+would exceed the limit. `maxfragmentation` separately limits each message to
+1024 frames by default. Exceeding either limit closes the connection with
+status 1009.
+
+Complete messages waiting for `receive` share a separate limit of four times
+`maxframesize` bytes (64 MiB by default). Exceeding it closes the connection
+with status 1008. These limits apply to both clients and servers.
 
 `HTTP.WebSockets.open` with a URL accepts the client timeouts
 `connect_timeout`, `request_timeout`, `response_header_timeout`,

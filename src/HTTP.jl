@@ -58,7 +58,14 @@ include("http_server.jl")
 include("http_server_files.jl")
 include("http_server_streams.jl")
 include("http2_server.jl")
+@static if _EVENT_LOOP_SUPPORTED
+    include("http_event_loop.jl")
+    _start_event_loops!(server, listener) = _EventLoop.start!(server, listener)
+    _stop_loops!(server, deadline) = _EventLoop.stop!(server, deadline)
+end
 include("http_stream.jl")
+include("http_zlib.jl")
+include("http_compression.jl")
 include("http_handlers.jl")
 using .Handlers
 include("http_sse.jl")
@@ -83,7 +90,7 @@ include("http_websockets.jl")
         :forceclose, :get, :get!, :get_request_context, :hasheader, :head, :header,
         :headercontains, :headers, :idle_connection_count, :isaborted, :isrecoverable,
         :listen, :listen!, :mkheaders, :nobody, :open, :options, :patch, :peeraddr, :port, :post,
-        :put, :query, :read_request, :removeheader, :removeheader!, :request, :retry_attempts, :roundtrip!,
+        :precompile_server, :put, :query, :read_request, :removeheader, :removeheader!, :request, :retry_attempts, :roundtrip!,
         :serve, :serve!, :servecontent, :servefile, :set_deadline!, :setheader, :setheader!, :setstatus,
         :sse_stream, :startwrite, :streamhandler, :trailers, :write_request!, :write_response!,
     ))

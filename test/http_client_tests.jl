@@ -1199,6 +1199,30 @@ end
     end
 end
 
+@testset "HTTP URL errors without a scheme leave out credentials" begin
+    for url in ("user:secret@host/x", "//user:secret@host/x", "http:user:secret@host/", "user:s@cret@host/")
+        err = try
+            HT._parse_http_url(url)
+        catch caught
+            caught
+        end
+        @test err isa ArgumentError
+        @test !occursin("secret", sprint(showerror, err)) && !occursin("cret", sprint(showerror, err))
+        done = Ref{Any}(nothing)
+        @test_throws ArgumentError HT.get(url; trace = event -> (event isa HT.DoneEvent && (done[] = event); nothing))
+        @test done[] isa HT.DoneEvent && !occursin("cret", (done[]::HT.DoneEvent).url)
+    end
+end
+
+@testset "HTTP URL with a second port separator" begin
+    # `host:` means the default port; in `host:8080:` the host would be `host:8080`.
+    @test HT._parse_http_url("http://a.com:/").address == "a.com:80"
+    @test HT._parse_http_url("https://[::1]:/p").address == "[::1]:443"
+    for url in ("http://a.com:8080:/", "http://a.com:8080:", "http://[::1]:8080:/", "http://u@a.com:80:/x")
+        @test_throws ArgumentError HT._parse_http_url(url)
+    end
+end
+
 @testset "HTTP URL authority characters" begin
     # Each of these would dial a host other than the one a browser or URIs.jl
     # reads from the same URL, or put control bytes into the Host header.
@@ -1208,6 +1232,19 @@ end
                 "http://%65xample.com/", "http://u ser@h/", "http://u%zz@h/", "http://u%4@h/",
                 "http://u\r\n@h/", "http://a|b/", "http://a\"b/")
         @test_throws ArgumentError HT._parse_http_url(url)
+    end
+    # System resolvers read a host that ends in a number as an IPv4 address,
+    # each platform its own way (macOS reads 010.0.0.1 as 10.0.0.1; glibc and
+    # browsers read it as 8.0.0.1), while URIs.jl reads a host name.
+    for host in ("127.1", "0x7f.1", "0x7f000001", "2130706433", "0", "010.0.0.1", "192.168.001.010",
+                 "127.0.0.1.", "1.2.3.4.5", "256.0.0.1", "a.123", "a.0x1F", "0x")
+        @test_throws "invalid IPv4 address" HT._parse_http_url("http://$host:8080/")
+        @test_throws "invalid IPv4 address" HT._parse_http_url(HT.URI("http://$host/"))
+    end
+    @test_throws "invalid IPv4 address" HT.get("http://127.1:1/"; retry = false)
+    @test_throws HT.ProtocolError HT._resolve_redirect_target("a:80", false, "http://0x7f.1/", "/", "a")
+    for host in ("127.0.0.1", "0.0.0.0", "1a.example", "a.1b", "a.0x1g", "0xg", "a1")
+        @test HT._parse_http_url("http://$host/").server_name == host
     end
     @test_throws "invalid character '\\\\' in URL userinfo" HT.get("http://allowed.com\\@127.0.0.1:1/"; retry = false)
     # URIs 1.7.2 and later already reject this authority when building the URI.
@@ -1402,6 +1439,44 @@ end
             HT.forceclose(tls_server)
             wait(tls_server)
             HTTP.@try_ignore NC.close(plain_listener)
+        end
+    end
+end
+
+@testset "HTTP pooled TLS connections are not reused for another pinned server name" begin
+    cert_file = joinpath(@__DIR__, "resources", "localhost-only.crt")
+    key_file = joinpath(@__DIR__, "resources", "localhost-only.key")
+    for protocol in (:h1, :h2)
+        tls_listener = TL.listen(
+            "tcp",
+            "127.0.0.1:0",
+            TL.Config(verify_peer = false, cert_file = cert_file, key_file = key_file, alpn_protocols = ["h2", "http/1.1"]);
+            backlog = 8,
+        )
+        address = ND.join_host_port("127.0.0.1", Int((TL.addr(tls_listener)::NC.SocketAddrV4).port))
+        server = HT.serve!(request -> HT.Response(200, "ok"), tls_listener)
+        # The certificate names only localhost; the client checks the name, not the chain.
+        client = HT.Client(transport = HT.Transport(tls_config = TL.Config(verify_peer = false, verify_hostname = true)))
+        fetch(server_name) = HT.do!(
+            client, address, HT.Request("GET", "/"; host = address); secure = true, server_name, protocol,
+        )
+        try
+            response = fetch("localhost")
+            @test response.status == 200
+            @test String(_read_all_body_bytes_client(response.body)) == "ok"
+            # The idle connection was verified for localhost, so it must not carry
+            # a request pinned to evil.example.
+            err = try
+                fetch("evil.example")
+                nothing
+            catch ex
+                ex
+            end
+            @test err !== nothing && occursin("not valid for host evil.example", sprint(showerror, err))
+        finally
+            close(client)
+            HT.forceclose(server)
+            wait(server)
         end
     end
 end
@@ -1868,6 +1943,23 @@ end
         @test parsed_tuple_query.url == "https://example.com:443/tuple?b=2&a=one"
         @test_throws ArgumentError HT._parse_http_url("https://example.com/invalid", [("ok", 1, 2)])
         @test_throws ArgumentError HT._parse_http_url("https://example.com/invalid", 42)
+
+        # Vector values are multi-valued parameters (#1559)
+        parsed_multi = HT._parse_http_url("https://example.com/multi", Dict("a" => [10, 20]))
+        @test parsed_multi.target == "/multi?a=10&a=20"
+        @test parsed_multi.url == "https://example.com:443/multi?a=10&a=20"
+        @test HT._parse_http_url("https://example.com/multi", Dict("a" => [10])).target == "/multi?a=10"
+        @test HT._parse_http_url("https://example.com/multi", Dict("a" => Int[])).target == "/multi"
+        @test HT._parse_http_url("https://example.com/multi", Dict("a" => Int[], "b" => 1)).target == "/multi?b=1"
+        @test HT._parse_http_url("https://example.com/multi", Dict("a" => [1, 2], "b" => "x")).target == "/multi?a=1&a=2&b=x"
+        @test HT._parse_http_url("https://example.com/multi", Dict("k" => ["a b", "c&d"])).target == "/multi?k=a%20b&k=c%26d"
+        @test HT._parse_http_url("https://example.com/multi", ["a" => [1, 2], "b" => 3]).target == "/multi?a=1&a=2&b=3"
+        @test HT._parse_http_url("https://example.com/multi", [("a", [1, 2])]).target == "/multi?a=1&a=2"
+        @test HT._parse_http_url(HT.URI("https://example.com/multi?x=0"), Dict("a" => [10, 20])).target == "/multi?x=0&a=10&a=20"
+        @test HT._parse_http_url("https://example.com/multi", (a = [10, 20],)).target == "/multi?a=10&a=20"
+        @test HT._parse_http_url("https://example.com/multi", (a = 1, b = "x y")).target == "/multi?a=1&b=x%20y"
+        @test HT._parse_http_url("https://example.com/multi", "a" => [10, 20]).target == "/multi?a=10&a=20"
+        @test HT._parse_http_url("https://example.com/multi", "a" => 1).target == "/multi?a=1"
 
         parsed_ipv6 = HT._parse_http_url("https://[2001:db8::1]/ipv6")
         @test parsed_ipv6.address == "[2001:db8::1]:443"
@@ -2892,7 +2984,7 @@ end
     @test config.expect_continue_timeout_ns == 1_500_000_000
 
     ctx = HT.RequestContext()
-    HT._apply_request_timeout_settings!(ctx, request_timeout_ns, config; now_ns=100)
+    HT._apply_request_timeout_settings!(ctx, request_timeout_ns, config; now_ns=Int64(100))
     stored = ctx.timeout_config
     @test stored !== nothing
     @test stored == config
@@ -3309,6 +3401,41 @@ end
             @test occursin("extra=true", body2)
             @test occursin("page=2", body2)
             @test !occursin("api_key=abc", body2)
+
+            # A query string keeps the defaults it does not name, and is sent as written.
+            resp3 = HT.get(client, "http://127.0.0.1:$(HT.port(server))/x"; query="page=3&q=a+b")
+            @test String(resp3.body) == "/x?api_key=abc&page=3&q=a+b"
+            resp4 = HT.get(client, "http://127.0.0.1:$(HT.port(server))/x"; query="page=%zz")
+            @test String(resp4.body) == "/x?api_key=abc&page=%zz"
+        finally
+            close(client)
+        end
+    finally
+        HT.forceclose(server)
+    end
+end
+
+@testset "Vector values repeat a form or Client query parameter (#1559)" begin
+    server = HT.serve!("127.0.0.1", 0; listenany=true) do req
+        return HT.Response(200; body=req.method == "POST" ? _read_all_body_bytes_client(req.body) : req.target)
+    end
+    try
+        url = "http://127.0.0.1:$(HT.port(server))/x"
+        @test String(HT.post(url; body=Dict("a" => [1, 2])).body) == "a=1&a=2"
+        @test String(HT.post(url; body=(a=["x y", "z"], b=3)).body) == "a=x+y&a=z&b=3"
+        @test String(HT.post(url; body=Dict("a" => Int[])).body) == ""
+        # A nested vector flattens, as in HTTP.jl 1.x.
+        @test String(HT.get(url; query=Dict("a" => ["x", ["y", "z"]])).body) == "/x?a=x&a=y&a=z"
+        @test String(HT.get(url; query=(a=1, b=[2, [3]])).body) == "/x?a=1&b=2&b=3"
+        @test String(HT.get(url; query="a" => [1, [2]]).body) == "/x?a=1&a=2"
+        @test_throws ArgumentError HT.get(url; query=:a)
+        @test_throws ArgumentError HT.get(url; query=missing)
+        client = HT.Client(default_query=Dict("tag" => ["a", "b"]))
+        try
+            @test String(HT.get(client, url).body) == "/x?tag=a&tag=b"
+            @test String(HT.get(client, url; query=Dict("id" => [1, 2])).body) == "/x?tag=a&tag=b&id=1&id=2"
+            @test String(HT.get(client, url; query="tag" => ["c", "d"]).body) == "/x?tag=c&tag=d"
+            @test String(HT.get(client, url; query=[("id", 1)]).body) == "/x?tag=a&tag=b&id=1"
         finally
             close(client)
         end
@@ -3385,7 +3512,7 @@ end
         @test result[1] == :err
         @test result[2] isa HT.CanceledError
         @test (result[2]::HT.CanceledError).message == "user pressed Ctrl-C"
-        @test isempty(ctx.cancel_callbacks)
+        @test isempty(HT._cancel_callbacks!(ctx).list)
     finally
         isready(release_handler) || HTTP.@try_ignore put!(release_handler, nothing)
         HT.forceclose(slow_server)
