@@ -118,7 +118,12 @@ end
 function run_http_trim_compression()::Nothing
     text = repeat("hello ", 1000)
     path = tempname() * ".txt"
-    write(path, text)
+    io = open(path, "w")
+    try
+        write(io, text)
+    finally
+        close(io)
+    end
     handler = HT.Handlers.compression_middleware() do request
         request.target == "/file" && return HT.servefile(request, path)
         return HT.Response(200, ["Content-Type" => "text/plain"], text)
