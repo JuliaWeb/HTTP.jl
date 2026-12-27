@@ -11,26 +11,17 @@ const NEVER = typemax(Int64)
 const MAX_SPARES = 16
 const MSG_NOSIGNAL = Cint(0x4000)
 const POLLING = 0
-const MOVING = -1
 
-# Only the loop owner may touch the socket or its epoll registration. When
-# detached, the handler owns reply, closing and continuation until it puts
-# this object on the return queue. A continuation receives a tracked socket
-# only after removal from epoll. It may never use the raw fd.
+# The polling task alone may touch the raw socket or change its epoll
+# registration. Once transferred to Reseau, only the connection task uses
+# the socket, through tracked. Nothing ever returns to the raw fd.
 mutable struct Connection
     const fd::Cint
     deadline::Int64
     first::Bool
-    detached::Bool
-    watching::Bool
-    closing::Bool
-    reply::Vector{UInt8}
-    continuation::Union{Nothing,Task}
     tracked::Union{Nothing,HTTP._ServerConn}
 end
-
-const EMPTY = UInt8[]
-Connection(fd) = Connection(fd, NEVER, true, false, true, false, EMPTY, nothing, nothing)
+Connection(fd) = Connection(fd, NEVER, true, nothing)
 
 # Scratch space stays with the task even when another task takes the loop.
 # detached tells teardown which tasks may outlive a forced close.
@@ -60,22 +51,17 @@ mutable struct Loop{F}
     alarm::Int64
     draining::Bool
     # A positive request number publishes current and owner. Exactly one
-    # of the owner, standby or monitor can exchange it for POLLING or MOVING.
+    # of the owner, standby or monitor can exchange that number for POLLING.
     @atomic request::Int
     requests::Int
     current::Union{Nothing,Connection}
     owner::Union{Nothing,Runner}
+    # Only the runner still named here can claim a yielded request. A
+    # migration can leave a previously scheduled standby on the old thread.
     @atomic standby::Union{Nothing,Runner}
     const runners::Vector{Runner}
     const spares::Vector{Vector{Runner}}
-    # handoff protects both return queues, sleeping and the wakeup fd's
-    # lifetime. pending is a hint to skip the lock on empty batches. done
-    # also tells parked runners and the monitor when they may exit.
-    const handoff::ReentrantLock
-    returned::Vector{Connection}
-    sending::Vector{Connection}
-    @atomic pending::Bool
-    sleeping::Bool
+    # done releases the standby tasks and lets the monitor begin teardown.
     @atomic done::Bool
 end
 
@@ -117,7 +103,7 @@ function Loop(server::HTTP.Server{F}, control, listener) where {F}
         return Loop{F}(server, control, listener, listening, epoll, wakeup, doorbell,
             Dict{Cint,Connection}(), Vector{EpollEvent}(undef, 128), 0, 0, NEVER, false,
             POLLING, 0, nothing, nothing, nothing, Runner[], [Runner[] for _ in 1:Threads.maxthreadid()],
-            ReentrantLock(), Connection[], Connection[], false, false, false)
+            false)
     catch
         doorbell === nothing || close(doorbell)
         wakeup >= 0 && SocketOps.close_socket_nothrow(wakeup)
@@ -128,8 +114,8 @@ end
 
 # Permanent transfer to Reseau. Remove the fd from the loop before registering
 # it with the shared poller. Publish it to close/forceclose before scheduling.
-function promote!(loop, c, task::Task)
-    c.watching && watch(loop.epoll, c.fd, false)
+function adopt!(loop, c)
+    watch(loop.epoll, c.fd, false)
     delete!(loop.connections, c.fd)
     parent = loop.listener.fd
     child = TCP._new_netfd(c.fd; family=parent.family, sotype=parent.sotype, net=parent.net, is_connected=true)
@@ -143,9 +129,14 @@ function promote!(loop, c, task::Task)
     catch
         close(child)
     end
+    return nothing
+end
+
+function promote!(loop, c, task::Task, mine::Bool=true)
+    mine && adopt!(loop, c)
     task.sticky = false
     schedule(task)
-    return nothing
+    return mine
 end
 
 function drop!(loop, c)
@@ -221,7 +212,7 @@ function error_task(server, c, request, err, bt)
     end
 end
 
-function finish_write!(loop, c, bytes, sent, deadline)
+function finish_write!(loop, c, bytes, sent, deadline, closing)
     server = loop.server
     rest = bytes[sent+1:end]
     task = @task resume!(server, c) do tracked
@@ -229,7 +220,7 @@ function finish_write!(loop, c, bytes, sent, deadline)
         HTTP._set_write_deadline!(tracked.conn, deadline)
         write(tracked.conn, rest)
         HTTP._clear_deadlines!(server, tracked.conn)
-        return !c.closing
+        return !closing
     end
     promote!(loop, c, task)
 end
@@ -239,12 +230,7 @@ end
     loop.alarm = min(loop.alarm, c.deadline)
 end
 
-function send!(loop, c, bytes)
-    continuation = c.continuation
-    if continuation !== nothing
-        c.continuation = nothing
-        return promote!(loop, c, continuation)
-    end
+function send!(loop, c, bytes, closing)
     server = loop.server
     deadline = HTTP._server_write_deadline_ns(server)
     deadline != 0 && Int64(time_ns()) >= deadline && return drop!(loop, c)
@@ -253,32 +239,23 @@ function send!(loop, c, bytes)
         Base.Libc.errno() == Base.Libc.EAGAIN || return drop!(loop, c)
         n = 0
     end
-    n < length(bytes) && return finish_write!(loop, c, bytes, n, deadline)
-    (c.closing || loop.draining) && return drop!(loop, c)
+    n < length(bytes) && return finish_write!(loop, c, bytes, n, deadline, closing)
+    (closing || loop.draining) && return drop!(loop, c)
     c.first = false
-    c.reply = EMPTY
     deadline!(loop, c, server.idle_timeout_ns > 0 ? server.idle_timeout_ns : server.read_timeout_ns)
-    if !c.watching
-        watch(loop.epoll, c.fd, true)
-        c.watching = true
-    end
     return nothing
 end
 
-function handle!(server, me, c, request)
-    empty!(me.output)
-    try
-        response = HTTP._call_request_handler(server, request)
-        if response isa HTTP.Response && !HTTP._is_head_request(request) &&
-                HTTP._append_small_reply!(me.output, response)
-            c.closing = HTTP._request_wants_close(request)
-        else
-            c.continuation = response_task(server, c, request, response)
-        end
-    catch err
-        c.continuation = error_task(server, c, request, err, catch_backtrace())
+# If another runner won the loop it is registering this connection with
+# Reseau. The event publishes tracked to this task, even when the handler
+# finished before the registration did.
+@inline function retain!(loop, me, number)
+    _, mine = @atomicreplace loop.request number => POLLING
+    if !mine
+        wait(me.wake)
+        @atomic me.detached = false
     end
-    return nothing
+    return mine
 end
 
 # Returns false if another task now owns the batch, including the next index.
@@ -309,60 +286,41 @@ function serve!(loop, me, c)::Bool
     number = loop.requests += 1
     loop.current = c
     @atomic :release loop.request = number
-    handle!(server, me, c, request)
-    _, mine = @atomicreplace loop.request number => POLLING
-    if mine
-        send!(loop, c, me.output)
-        return true
+    response = try
+        HTTP._call_request_handler(server, request)
+    catch err
+        task = error_task(server, c, request, err, catch_backtrace())
+        return promote!(loop, c, task, retain!(loop, me, number))
     end
-    while (@atomic loop.request) == MOVING
-        ccall(:jl_cpu_pause, Cvoid, ())
-    end
-    give_back!(loop, me, c)
-    return false
-end
-
-# No allocation or yield while MOVING. The previous owner may already be
-# waiting for us to mark its connection before it queues the reply.
-function take_loop!(loop, number)
-    _, won = @atomicreplace loop.request number => MOVING
-    won || return false
-    (loop.current::Connection).detached = true
-    @atomic (loop.owner::Runner).detached = true
-    @atomic loop.control.detached += 1
-    @atomic loop.standby = nothing
-    @atomic loop.request = POLLING
-    return true
-end
-
-function give_back!(loop, me, c)
-    c.continuation === nothing && (c.reply = copy(me.output))
-    @lock loop.handoff begin
-        if !loop.done
-            push!(loop.returned, c)
-            if length(loop.returned) == 1
-                @atomic :release loop.pending = true
-                loop.sleeping && signal(loop.wakeup, true)
-            end
-        elseif c.continuation !== nothing
-            schedule(c.continuation::Task)
+    mine = retain!(loop, me, number)
+    if mine && response isa HTTP.Response && !HTTP._is_head_request(request)
+        empty!(me.output)
+        small = try
+            HTTP._append_small_reply!(me.output, response)
+        catch err
+            return promote!(loop, c, error_task(server, c, request, err, catch_backtrace()))
         end
-        @atomic me.detached = false
-        @atomic loop.control.detached -= 1
+        if small
+            send!(loop, c, me.output, HTTP._request_wants_close(request))
+            return true
+        end
     end
-    return nothing
+    return promote!(loop, c, response_task(server, c, request, response), mine)
 end
 
-function receive_replies!(loop)
-    @lock loop.handoff begin
-        loop.sending, loop.returned = loop.returned, loop.sending
-        @atomic :release loop.pending = false
-    end
-    for c in loop.sending
-        c.detached = false
-        send!(loop, c, c.reply)
-    end
-    empty!(loop.sending)
+# A connection whose handler blocked stays with the regular server. A client
+# doing repeated I/O then pays for the handover only on its first wait.
+# The winner owns the batch and the old runner's socket. Register that socket
+# before resuming polling, so shutdown cannot miss a connection in transit.
+function take_loop!(loop, number)
+    _, won = @atomicreplace loop.request number => POLLING
+    won || return false
+    old = loop.owner::Runner
+    @atomic old.detached = true
+    @atomic loop.standby = nothing
+    adopt!(loop, loop.current::Connection)
+    notify(old.wake)
+    return true
 end
 
 # Only the owner adds tasks. A standby is pinned until it takes the loop.
@@ -481,7 +439,6 @@ function sweep!(loop, first_drain, cutoff)
     now = Int64(time_ns())
     loop.alarm = cutoff
     for c in values(loop.connections)
-        c.detached && continue
         if first_drain
             # Allow one last read of data already on the way to an idle socket.
             c.deadline = min(c.deadline, now + 100_000_000)
@@ -498,23 +455,21 @@ function sweep!(loop, first_drain, cutoff)
 end
 
 function park!(loop)
-    # Under handoff, a reply is already queued or its producer will see
-    # sleeping and ring the eventfd. Adding a ready epoll set fires at once.
-    @lock loop.handoff begin
-        isempty(loop.returned) || return nothing
-        loop.sleeping = true
-    end
+    # Adding a ready epoll set fires at once, including a stop signal
+    # received between the nonblocking poll and this registration.
     doorbell = loop.doorbell
     watch(doorbell.sysfd, loop.epoll, true)
-    IOPoll.set_read_deadline!(doorbell, loop.alarm == NEVER ? Int64(0) : loop.alarm)
-    @atomic loop.control.awake -= 1
+    # Closing a caller-supplied listener removes it silently from epoll.
+    # Only the last loop to park needs a periodic wake to notice that close.
+    last = (@atomic loop.control.awake -= 1) == 0
+    deadline = last ? min(loop.alarm, HTTP._deadline_after(1_000_000_000)) : loop.alarm
     try
+        IOPoll.set_read_deadline!(doorbell, deadline == NEVER ? Int64(0) : deadline)
         IOPoll.waitread(doorbell.pd)
     catch err
         err isa IOPoll.DeadlineExceededError || rethrow()
     finally
         (@atomic loop.control.awake += 1) == 1 && notify(loop.control.wake)
-        @lock loop.handoff loop.sleeping = false
         watch(doorbell.sysfd, loop.epoll, false)
     end
     return nothing
@@ -535,20 +490,20 @@ function poll!(loop, me)
             else
                 c = get(loop.connections, fd, nothing)
                 c === nothing && continue
-                if c.detached
-                    # Park a hangup or pipelined read until the reply returns.
-                    watch(loop.epoll, fd, false)
-                    c.watching = false
-                elseif c.deadline == NEVER || Int64(time_ns()) < c.deadline
+                if c.deadline == NEVER || Int64(time_ns()) < c.deadline
                     serve!(loop, me, c) || return false
                 end
             end
         end
-        # A reply or timeout may close a descriptor still listed in a batch.
-        # Apply both between batches, before the kernel can reuse that number.
+        # Apply timeouts between batches. Closing a still-listed descriptor
+        # mid-batch could deliver its event to a new socket with that number.
         batches += 1
         (batches & 15 == 0 || !Base.Partr.multiq_check_empty()) && yield()
         stop = @atomic :acquire loop.control.stop
+        if stop == 0 && !isopen(loop.listener)
+            stop!(loop.server, Int64(0))
+            stop = @atomic :acquire loop.control.stop
+        end
         cutoff = stop == 0 ? NEVER : stop
         now = Int64(time_ns())
         now >= cutoff && return true
@@ -558,7 +513,6 @@ function poll!(loop, me)
             accept_ready!(loop)
             HTTP._close_listener!(loop.server)
         end
-        (@atomic :acquire loop.pending) && receive_replies!(loop)
         loop.alarm = min(loop.alarm, cutoff)
         (first_drain || now >= loop.alarm) && sweep!(loop, first_drain, cutoff)
         loop.draining && isempty(loop.connections) && return true
@@ -580,7 +534,7 @@ function run_loop(loop, me)
         rethrow()
     finally
         if finished
-            @lock loop.handoff @atomic :release loop.done = true
+            @atomic :release loop.done = true
             notify(loop.control.wake)
         end
     end
@@ -593,9 +547,6 @@ function release!(loop)
     end
     for c in values(loop.connections)
         SocketOps.close_socket_nothrow(c.fd)
-    end
-    for c in loop.returned
-        c.continuation === nothing || schedule(c.continuation::Task)
     end
     empty!(loop.connections)
     close(loop.doorbell)
@@ -620,7 +571,7 @@ function stop!(server, deadline)
 end
 
 function start!(server::HTTP.Server{F}, listener) where {F}
-    control = HTTP._LoopControl(Cint[], 0, 0, 0, Base.Event(true))
+    control = HTTP._LoopControl(Cint[], 0, 0, Base.Event(true))
     server.loop = control
     loops = Loop{F}[]
     try

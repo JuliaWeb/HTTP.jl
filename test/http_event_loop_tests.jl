@@ -208,6 +208,68 @@ end
                     close(c)
                 end
             end
+            # A short body still takes the fast writer. Make the head larger
+            # than the socket buffer to force a partial write and verify that
+            # the regular server finishes it exactly once and keeps reading.
+            withserver(req -> req.target == "/big" ?
+                    HTTP.Response(200, ["X-Pad" => large], "ok") : handler(req)) do s
+                c = connect(s)
+                try
+                    write(c, "GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+                    expected = "HTTP/1.1 200 OK\r\nX-Pad: " * large * "\r\nContent-Length: 2\r\n\r\nok"
+                    @test String(read(c, sizeof(expected))) == expected
+                    write(c, GET * FINAL)
+                    @test String(read(c)) == OK
+                finally
+                    close(c)
+                end
+            end
+        end
+
+        @testset "blocking serve and a caller-supplied listener" begin
+            listener = TCP.listen(TCP.loopback_addr(0))
+            serving = Threads.@spawn HTTP.serve(handler, listener; event_loop=true)
+            c = TCP.connect(TCP.addr(listener))
+            try
+                write(c, GET * FINAL)
+                @test String(read(c)) == OK
+            finally
+                close(c)
+                close(listener)
+            end
+            @test !isopen(fetch(serving))
+            @test_throws Reseau.IOPoll.NetClosingError HTTP.serve!(handler, listener; event_loop=true)
+        end
+
+        @testset "pipeline during a handler wait" begin
+            entered = Base.Event()
+            resume = Base.Event()
+            calls = String[]
+            s = HTTP.serve!(0; event_loop=true) do req
+                push!(calls, req.target)
+                if req.target == "/one"
+                    notify(entered)
+                    wait(resume)
+                end
+                HTTP.Response(200, req.target)
+            end
+            c = connect(s)
+            try
+                write(c, "GET /one HTTP/1.1\r\nHost: x\r\n\r\n")
+                wait(entered)
+                while isempty(HTTP._server_conns(s))
+                    yield()
+                end
+                write(c, "GET /two HTTP/1.1\r\nHost: x\r\n" * FINAL)
+                notify(resume)
+                head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"
+                @test String(read(c)) == head * "/one" * head * "/two"
+                @test calls == ["/one", "/two"]
+            finally
+                notify(resume)
+                close(c)
+                HTTP.forceclose(s)
+            end
         end
 
         @testset "takeover and shutdown" begin

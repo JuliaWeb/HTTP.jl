@@ -79,7 +79,6 @@ mutable struct _LoopControl
     const wakeups::Vector{Cint}
     @atomic stop::Int64
     @atomic awake::Int
-    @atomic detached::Int
     const wake::Base.Event
 end
 
@@ -1882,8 +1881,9 @@ Julia's `:interactive` thread pool; see [`Server`](@ref).
   connections on Linux x86-64 or ARM64. Each worker in Julia's default pool
   gets a loop. One task can handle many requests, but each handler call gets
   fresh task-local storage. Another task can take over polling when a handler
-  waits or keeps a worker busy. Split or pipelined requests, upgrades, HTTP/2
-  and streaming responses transfer the connection to the regular server.
+  waits or keeps a worker busy. Its connection then stays with the regular
+  server, as do split or pipelined requests, upgrades, HTTP/2 and streaming
+  responses.
   TLS listeners and unsupported platforms raise `ArgumentError` at startup.
 - `read_header_timeout`, `read_timeout`, `write_timeout`, `idle_timeout`:
   timeouts in seconds, all off by default. Each also has a nanosecond form
