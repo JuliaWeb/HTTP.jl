@@ -1712,29 +1712,21 @@ helper used by the transport layer to interrupt in-flight reads/writes.
 callback must not wait for I/O or for a lock that I/O can hold.
 """
 function _on_cancel!(ctx::RequestContext, callback::Function)
-    if (@atomic :acquire ctx.canceled_flag)
-        try
-            # Not inlined, so a trimmed program compiles a method for this
-            # callback type that `cancel!` can call at run time. One such call
-            # in `_on_cancel!` is enough.
-            @noinline callback()
-        catch
-        end
-        return ctx
-    end
     registered = _cancel_callbacks!(ctx)
     lock(registered.lock)
     try
-        if (@atomic :acquire ctx.canceled_flag)
-            try
-                callback()
-            catch
-            end
-        else
+        if !canceled(ctx)
             push!(registered.list, callback)
+            return ctx
         end
     finally
         unlock(registered.lock)
+    end
+    # As in cancel!, never call out while holding the callback lock.
+    try
+        # Keep a compiled method that cancel! can call in a trimmed program.
+        @noinline callback()
+    catch
     end
     return ctx
 end

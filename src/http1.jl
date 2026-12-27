@@ -991,18 +991,6 @@ function _fill_fixed_head!(out::Vector{UInt8}, pos::Int, response::Response, rea
     return nothing
 end
 
-# Appends a response head to `out` and returns true, or returns false and leaves
-# `out` alone when the general writer is needed. A body of known size needs only
-# a generated Content-Length.
-function _append_fixed_head!(out::Vector{UInt8}, response::Response)::Bool
-    n, reason, digits = _fixed_head_layout(response)
-    n < 0 && return false
-    pos = length(out) + 1
-    resize!(out, length(out) + n)
-    _fill_fixed_head!(out, pos, response, reason, digits)
-    return true
-end
-
 @inline function _has_fixed_head(response::Response)::Bool
     return !response.close && response.content_length >= 0 &&
         response.proto_major == 1 && response.proto_minor == 1 && _body_allowed_for_status(response.status) &&
@@ -1206,19 +1194,18 @@ end
     head.method, head.target, head.headers, Headers(), body, head.host, head.content_length,
     UInt8(1), UInt8(1), head.close, RequestContext())
 
-# Common field names in a table without collisions, found by length and first and
-# last letter.
-@inline _name_slot(n::Int, first::UInt8, last::UInt8, k::UInt32)::Int =
-    Int((((n % UInt32) + (UInt32(first | 0x20) << 5) + (UInt32(last | 0x20) << 11)) * k) >> 25) + 1
-const _COMMON_NAME_FACTOR = let names = collect(keys(_COMMON_CANONICAL_HEADER_KEYS))
-    slot(name, k) = _name_slot(ncodeunits(name), codeunit(name, 1), codeunit(name, ncodeunits(name)), k)
-    first(k for k in UInt32(0x01000193):UInt32(2):typemax(UInt32) if allunique(slot(name, k) for name in names))
+# The multiplier puts the common names in distinct slots using their length
+# and first and last letters. Collisions are harmless: _scanned_name checks
+# the whole name and falls back to canonical_header_key on a miss.
+@inline function _name_slot(n::Int, first::UInt8, last::UInt8)::Int
+    key = (n % UInt32) + (UInt32(first | 0x20) << 5) + (UInt32(last | 0x20) << 11)
+    return Int((key * 0x01002d53) >> 25) + 1
 end
 const _COMMON_NAME_TABLE = let table = fill("", 128)
     for name in keys(_COMMON_CANONICAL_HEADER_KEYS)
         all(b -> 0x41 <= b <= 0x5a || 0x61 <= b <= 0x7a || b == 0x2d, codeunits(name)) ||
             error("_COMMON_NAME_TABLE entries must contain only ASCII letters and '-'")
-        table[_name_slot(ncodeunits(name), codeunit(name, 1), codeunit(name, ncodeunits(name)), _COMMON_NAME_FACTOR)] = name
+        table[_name_slot(ncodeunits(name), codeunit(name, 1), codeunit(name, ncodeunits(name)))] = name
     end
     table
 end
@@ -1227,7 +1214,7 @@ end
 # it is a common one. Table names contain only ASCII letters and `-`, so among
 # token bytes setting bit 0x20 matches only case.
 @inline function _scanned_name(p::Ptr{UInt8}, n::Int)::String
-    name = @inbounds _COMMON_NAME_TABLE[_name_slot(n, unsafe_load(p), unsafe_load(p, n), _COMMON_NAME_FACTOR)]
+    name = @inbounds _COMMON_NAME_TABLE[_name_slot(n, unsafe_load(p), unsafe_load(p, n))]
     if ncodeunits(name) == n
         same = true
         for i in 1:n
@@ -1277,7 +1264,8 @@ function _scan_head(reader::_ConnReader, max_line_bytes::Int, max_header_bytes::
     buf, start, stop = reader.buf, reader.next, reader.stop
     # The shortest request with a Host header, "GET / HTTP/1.1\r\nHost:\r\n\r\n".
     stop - start + 1 >= 25 || return nothing
-    # Limits are per line and for all header lines. A head within both passes.
+    # A conservative check on the whole head saves counting individual lines.
+    # The line parser decides when only the individual lines fit.
     limit = min(max_line_bytes, max_header_bytes)
     GC.@preserve buf begin
         p = pointer(buf)

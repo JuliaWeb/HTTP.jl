@@ -330,6 +330,27 @@ end
     @test HT.canceled(ctx)
 end
 
+@testset "callbacks run once when registration races with cancellation" begin
+    ctx = HT.RequestContext()
+    start = Base.Event()
+    calls = [Threads.Atomic{Int}(0) for _ in 1:16]
+    @sync begin
+        for counter in calls
+            Threads.@spawn begin
+                wait(start)
+                HT._on_cancel!(ctx, () -> Threads.atomic_add!(counter, 1))
+            end
+        end
+        Threads.@spawn begin
+            wait(start)
+            HT.cancel!(ctx)
+        end
+        notify(start)
+    end
+    HT.cancel!(ctx)
+    @test all(counter -> counter[] == 1, calls)
+end
+
 @testset "HTTP core bodies" begin
     body = HT.BytesBody(UInt8[0x41, 0x42, 0x43])
     @test length(body) == 3

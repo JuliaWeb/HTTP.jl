@@ -713,7 +713,7 @@ end
 # What a parsed request says, plus the bytes left after its head.
 function _head_fields(request, rest)
     return (request.method, request.target, Int(request.proto_major), Int(request.proto_minor),
-        collect(request.headers), request.host, max(request.content_length, 0), request.close, rest)
+        collect(request.headers), request.host, request.content_length, request.close, rest)
 end
 
 @testset "HTTP/1 one-pass request head agrees with the line parser" begin
