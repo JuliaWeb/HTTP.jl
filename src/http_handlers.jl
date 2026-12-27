@@ -19,6 +19,7 @@ import ..Response
 import ..Stream
 import ..Cookies
 import ..BytesBody
+import ..EmptyBody
 import ..Headers
 import ..setstatus
 import ..setheader
@@ -141,7 +142,8 @@ function find(y, itr; by=identity, eq=(==))
     return nothing
 end
 
-function insert!(node::Node, leaf, segments, i)
+# The trie stores heterogeneous leaves. Share the insertion code across handlers.
+function insert!(node::Node, @nospecialize(leaf::Leaf), segments, i)
     if i > length(segments)
         j = find(leaf.method, node.methods; by=x -> x.method, eq=(x, y) -> x == "*" || x == y)
         if j === nothing
@@ -286,19 +288,106 @@ end
 """
 function register! end
 
-function register!(r::Router, method, path, handler)
-    segments = map(segment, split(path, '/'; keepempty=false))
-    if r.middleware !== nothing
-        handler = r.middleware(handler)
-    end
-    insert!(r.routes, Leaf(method, Tuple{Int,String}[], path, handler), segments, 1)
+# Specialize on forwarded functions so trimmed builds can resolve the
+# middleware call and the Leaf constructor for each handler.
+function register!(r::Router, method, path, handler::F) where {F}
+    segments = Union{String,Variable}[segment(part) for part in split(path, '/'; keepempty=false)]
+    wrapped = r.middleware === nothing ? handler : r.middleware(handler)
+    insert!(r.routes, Leaf(method, Tuple{Int,String}[], path, wrapped), segments, 1)
     return nothing
 end
 
-register!(r::Router, path, handler) = register!(r, "*", path, handler)
+register!(r::Router, path, handler::F) where {F} = register!(r, "*", path, handler)
 
-register!(handler, r::Router, method, path) = register!(r, method, path, handler)
-register!(handler, r::Router, path) = register!(r, "*", path, handler)
+register!(handler::F, r::Router, method, path) where {F} = register!(r, method, path, handler)
+register!(handler::F, r::Router, path) where {F} = register!(r, "*", path, handler)
+
+"""
+    HTTP.Handlers.static_dispatch(middleware=nothing)
+
+Use as the third argument of [`Router`](@ref) to compile routes for
+`juliac --trim=safe`. Each route calls its handler through a compiled function
+pointer. If supplied, `middleware` wraps the handler before it is compiled.
+
+```julia
+router = HTTP.Router(HTTP.Handlers.default404, HTTP.Handlers.default405,
+    HTTP.Handlers.static_dispatch())
+```
+
+Register routes at run time, for example in `__init__`. Function pointers
+cannot be saved in a precompiled package. Registration compiles each handler
+for both empty and buffered request bodies, which adds startup time.
+
+Use this option with [`serve!`](@ref). A matched [`listen!`](@ref HTTP.listen!)
+stream raises an `ArgumentError`. Requests constructed with other body types
+use ordinary Julia dispatch.
+"""
+static_dispatch(middleware=nothing) = _StaticDispatch(middleware)
+
+struct _StaticDispatch{M}
+    middleware::M
+end
+
+(s::_StaticDispatch)(handler::F) where {F} = _HandlerFn(s.middleware === nothing ? handler : s.middleware(handler))
+
+# The request, handler and result stay in a single Julia object. The callback
+# knows the concrete handler type even when the route lookup does not.
+mutable struct _HandlerCall{R}
+    handler::Any
+    request::R
+    result::Any
+    failed::Bool
+end
+
+struct _CallHandler{H} <: Function end
+
+function (::_CallHandler{H})(call::_HandlerCall{R}) where {H,R}
+    # Keep exceptions inside the callback and throw them on the Julia side.
+    try
+        call.result = (call.handler::H)(call.request)
+    catch err
+        call.result = err
+        call.failed = true
+    end
+    return nothing
+end
+
+@generated function _handler_fptr(::Type{H}, ::Type{R}) where {H,R}
+    return quote
+        @cfunction($(_CallHandler{H}()), Cvoid, (Ref{_HandlerCall{$R}},))
+    end
+end
+
+struct _HandlerFn
+    handler::Any
+    empty_ptr::Ptr{Cvoid}
+    bytes_ptr::Ptr{Cvoid}
+end
+
+function _HandlerFn(handler::H) where {H}
+    # Function pointers are process-local and cannot be saved in a package image.
+    ccall(:jl_generating_output, Cint, ()) == 1 && return _HandlerFn(handler, C_NULL, C_NULL)
+    return _HandlerFn(handler, _handler_fptr(H, Request{EmptyBody}),
+        _handler_fptr(H, Request{BytesBody{Vector{UInt8}}}))
+end
+
+function _call_handler_fn(h::_HandlerFn, fptr::Ptr{Cvoid}, req::R) where {R}
+    fptr == C_NULL && throw(ArgumentError("Register static_dispatch routes at run time. This route was saved during precompilation."))
+    call = _HandlerCall{R}(h.handler, req, nothing, false)
+    ccall(fptr, Cvoid, (Ref{_HandlerCall{R}},), call)
+    call.failed && throw(call.result)
+    return call.result
+end
+
+(h::_HandlerFn)(req::Request{EmptyBody}) = _call_handler_fn(h, h.empty_ptr, req)
+(h::_HandlerFn)(req::Request{BytesBody{Vector{UInt8}}}) = _call_handler_fn(h, h.bytes_ptr, req)
+(h::_HandlerFn)(req) = h.handler(req)
+# `serve!` also compiles its stream-handler path, so a stream must not reach
+# ordinary dispatch here.
+(::_HandlerFn)(::Stream) = throw(ArgumentError("static_dispatch requires a serve! request handler"))
+
+_route_handler(::Router, handler) = handler
+_route_handler(::Router{T,S,<:_StaticDispatch}, handler) where {T,S} = handler::_HandlerFn
 
 const Params = Dict{String,String}
 
@@ -351,7 +440,7 @@ function (r::Router)(stream::Stream)
     end
     req.context[:route] = route
     isempty(params) || (req.context[:params] = params)
-    return handler(stream)
+    return _route_handler(r, handler)(stream)
 end
 
 function (r::Router)(req::Request)
@@ -363,7 +452,7 @@ function (r::Router)(req::Request)
     end
     req.context[:route] = route
     isempty(params) || (req.context[:params] = params)
-    return handler(req)
+    return _route_handler(r, handler)(req)
 end
 
 """
@@ -372,7 +461,7 @@ end
 Return the registered path, such as `"/users/{id}"`, of the route that matched
 `req`, or `nothing`.
 """
-getroute(req) = get(req.context, :route, nothing)
+getroute(req) = get(req.context, :route, nothing)::Union{Nothing,String}
 
 """
     HTTP.getparams(req) -> Union{Nothing, Dict{String, String}}
@@ -380,7 +469,7 @@ getroute(req) = get(req.context, :route, nothing)
 Return the path variables of the route that matched `req`, as sent (still
 percent-encoded), or `nothing` when no route matched or it has no variables.
 """
-getparams(req) = get(req.context, :params, nothing)
+getparams(req) = get(req.context, :params, nothing)::Union{Nothing,Params}
 
 """
     HTTP.getparam(req, name, default=nothing)
@@ -700,11 +789,9 @@ Return the cookies in the `Cookie` header of `req`.
 """
 getcookies(req) = get(() -> Cookies.cookies(req), req.context, :cookies)
 
-# `compression_middleware`, `handlertimeout` and `logging_middleware` are
-# documented public API but not exported; mark them public on Julia versions
-# that support the mechanism (the source stays parseable on 1.10).
+# Mark the middleware public without exporting it. Julia 1.10 lacks `public`.
 @static if Base.VERSION >= v"1.11.0-DEV.469"
-    Core.eval(@__MODULE__, Expr(:public, :compression_middleware, :handlertimeout, :logging_middleware))
+    Core.eval(@__MODULE__, Expr(:public, :compression_middleware, :handlertimeout, :logging_middleware, :static_dispatch))
 end
 
 end

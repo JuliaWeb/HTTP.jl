@@ -170,9 +170,8 @@ function fallback!(loop, c, prefix)
     promote!(loop, c, task; state=HTTP._ConnState.NEW)
 end
 
-# A task packages the concrete response type for the regular writer. It runs
-# once the owner has supplied the socket, or just releases the body if a
-# forced close won the race. Never repeat the handler or resend a partial head.
+# Finish the handed-off work once the owner has supplied the socket. If forced
+# shutdown won the race, the task only needs to release any response body.
 function resume!(f::F, server, c) where {F}
     tracked = c.tracked
     if tracked === nothing
@@ -187,22 +186,17 @@ function resume!(f::F, server, c) where {F}
     finally
         keep || HTTP._finalize_server_conn!(server, tracked)
     end
-    keep && HTTP._serve_h1_conn!(server, tracked, tracked.conn::TCP.Conn, false, nothing, true)
+    keep && HTTP._serve_h1_conn!(server, tracked, tracked.conn::TCP.Conn, false, true)
     return nothing
 end
 
 function response_task(server, c, request, response)
-    return @task begin
-        tracked = c.tracked
+    return @task resume!(server, c) do tracked
         if tracked === nothing
             response isa HTTP.Response && HTTP._close_response_body!(response)
-        else
-            # Only the request metadata is needed to write the response. A
-            # buffered BytesBody would widen the reader's request union beyond
-            # the types that juliac can dispatch statically.
-            metadata = HTTP._stream_request_metadata(request)
-            HTTP._serve_h1_conn!(server, tracked, tracked.conn::TCP.Conn, false, (metadata, response))
+            return false
         end
+        return HTTP._serve_h1_request!(server, tracked, request, UInt8[], Some(response))
     end
 end
 

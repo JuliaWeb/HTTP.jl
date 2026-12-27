@@ -328,6 +328,7 @@ end
                 if req.target == "/one"
                     notify(entered)
                     wait(resume)
+                    return HTTP.Response(200, HTTP.BytesBody(b"/one"); content_length=4)
                 end
                 HTTP.Response(200, req.target)
             end

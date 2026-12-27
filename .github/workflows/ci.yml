@@ -11,8 +11,8 @@ jobs:
   test:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - ${{ github.event_name }}
     runs-on: ${{ matrix.os }}
-    # Keep hangs bounded while allowing the full test suite and all 15 native
-    # trim builds: cold runners can reach the final TLS build after 25 minutes.
+    # Allow time for the full test suite and all 16 native trim builds. Cold
+    # runners can reach the last build after 25 minutes.
     timeout-minutes: 35
     # Prerelease Julia is informational; don't let it block merges.
     continue-on-error: ${{ matrix.version == 'pre' }}
@@ -60,7 +60,7 @@ jobs:
           # 32-bit libstdc++ ("Unable to dlopen(cxxpath) in parent!"), so it
           # uses its own.
           echo "JULIA_PROBE_LIBSTDCXX=0" >> "$GITHUB_ENV"
-          # One trim build and run: all 15 put a 32-bit job at the timeout.
+          # Run one trim build to stay within the 32-bit job timeout.
           echo "HTTP_TRIM_ONLY=http_trim_client_h1_upload.jl" >> "$GITHUB_ENV"
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1

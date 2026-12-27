@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `HTTP.Handlers.static_dispatch()` lets a router call its handlers in a native
+  executable built with `juliac --trim=safe`. Use it with `serve!` and register
+  routes when the application starts. Both HTTP/1 server modes support
+  handlers that declare several possible response types. ([#1516])
 - `HTTP.Handlers.compression_middleware` compresses responses such as JSON and
   HTML for clients that accept gzip. It also compresses streamed bodies,
   including files served by `HTTP.fileserver`, and adjusts cache headers and
@@ -19,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and HTTP/2 connections to the regular server. ([#1604])
 
 ### Changed
+- Registering routes with many different handler types takes less compilation
+  time. Route registration, `getroute` and `getparams` now expose their types
+  to the compiler for trimmed builds. ([#1516])
 - For HTTP/1 requests with a fixed body length of up to 64 KiB, `serve!` reads
   the body into its final buffer, saving a copy and up to 16 KiB of temporary
   storage per request. ([#1596])
@@ -2007,3 +2014,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1604]: https://github.com/JuliaWeb/HTTP.jl/issues/1604
 [#1596]: https://github.com/JuliaWeb/HTTP.jl/issues/1596
 [#1598]: https://github.com/JuliaWeb/HTTP.jl/issues/1598
+[#1516]: https://github.com/JuliaWeb/HTTP.jl/issues/1516

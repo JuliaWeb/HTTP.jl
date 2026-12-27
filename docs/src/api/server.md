@@ -35,9 +35,9 @@ HTTP.precompile_server
 
 ## Routing and Middleware
 
-The router and middleware live in `HTTP.Handlers`. Except for `handlertimeout`,
-`logging_middleware` and `compression_middleware`, the names below are also
-available from `HTTP` directly, as in `HTTP.Router` and `HTTP.register!`.
+Use `HTTP.Handlers` for `handlertimeout`, `logging_middleware`,
+`compression_middleware` and `static_dispatch`. The other names below are also
+available directly from `HTTP`, including `HTTP.Router` and `HTTP.register!`.
 
 ```@docs
 HTTP.Handlers.Handler
@@ -52,6 +52,7 @@ HTTP.Handlers.getcookies
 HTTP.Handlers.handlertimeout
 HTTP.Handlers.logging_middleware
 HTTP.Handlers.compression_middleware
+HTTP.Handlers.static_dispatch
 ```
 
 ## Server-Sent Events

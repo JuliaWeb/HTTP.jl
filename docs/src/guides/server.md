@@ -266,6 +266,43 @@ router = HTTP.Router(
 )
 ```
 
+### Routers in native executables
+
+To compile a router with `juliac --trim=safe`, use
+[`HTTP.Handlers.static_dispatch`](@ref) as its middleware. A router can hold
+many different handler types. This option gives each route a compiled call
+for the empty and buffered requests that `HTTP.serve!` passes to handlers.
+
+The server also needs to know which response types it can receive. Include
+all the response types returned by your handlers and middleware, including
+the default 404 and 405 responses, in the type assertion on the served
+handler.
+
+```julia
+using HTTP
+
+const AppResponse = Union{HTTP.Response{String}, HTTP.Response{HTTP.EmptyBody}}
+
+function start_server()
+    router = HTTP.Router(HTTP.Handlers.default404, HTTP.Handlers.default405,
+        HTTP.Handlers.static_dispatch())
+    HTTP.register!(router, "GET", "/users/{id}") do req
+        return HTTP.Response(200, "user " * HTTP.getparam(req, "id", ""))
+    end
+    return HTTP.serve!(req -> router(req)::AppResponse, "127.0.0.1", 8080)
+end
+```
+
+Use `HTTP.Handlers.static_dispatch(auth_middleware)` to wrap each route
+with your own middleware. Register routes when the application starts.
+Precompiled packages cannot store the function pointers, and compiling
+handlers at registration adds startup time. Stream handlers passed to
+`HTTP.listen!` require a plain router.
+
+If a handler throws, the router throws the same value on the Julia side
+of the compiled call. To log the original backtrace, catch and log the
+error inside the handler or its middleware.
+
 ### Request logging
 
 `HTTP.Handlers.logging_middleware` wraps a handler and logs one record per
