@@ -35,6 +35,7 @@ import ..get_request_context
 import .._request_with_context
 import ..peeraddr
 import .._stream_error_status
+import .._compress_response
 import ..@_spawn_interactive
 import ..@try_ignore
 import ..URIs
@@ -632,6 +633,66 @@ function handlertimeout(
     return handler -> _HandlerTimeoutMiddleware(handler, timeout_ns, Int(status), response_body, String(content_type))
 end
 
+struct _CompressionMiddleware{H}
+    handler::H
+    min_length::Int64
+    level::Int
+end
+
+function (middleware::_CompressionMiddleware)(req::Request)
+    response = middleware.handler(req)
+    # The server answers 500 to anything but a `Response`.
+    response isa Response || return response
+    return _compress_response(req, response, middleware.min_length, middleware.level)
+end
+
+function (middleware::_CompressionMiddleware)(::Stream)
+    throw(ArgumentError("compression_middleware only supports request handlers"))
+end
+
+"""
+    compression_middleware(handler; min_length=1024, level=6) -> handler
+
+Wrap a request handler to compress its responses with gzip. Clients that omit
+`Accept-Encoding`, refuse gzip or prefer `identity` get the original body.
+
+The middleware uses `Content-Type` to select text, JSON, JavaScript, XML, SVG
+and similar formats. It skips
+
+- an empty response or one with a known length under `min_length` bytes
+- a response that already has a `Content-Encoding`
+- a response with `Cache-Control: no-transform`
+- a response with a content digest or HTTP message signature
+- partial content (status 206) and server-sent events
+
+Every response that can be compressed gets `Vary: Accept-Encoding`, so a cache
+keeps the two forms apart. Compressing makes a strong `ETag` weak and removes
+`Accept-Ranges`. The middleware leaves the handler's response fields intact.
+Responses with strings or byte vectors can be reused across requests.
+
+A streamed body, such as a file from [`fileserver`](@ref HTTP.fileserver), is
+compressed while it is read. Each chunk is flushed, so a client can read what a
+slow source has sent so far. Return a fresh stream for each request. A stream
+of unknown length is compressed without waiting to reach `min_length`.
+
+`level` is zlib's compression level, from 1 (fastest) to 9 (smallest). Only
+request handlers are supported.
+
+```julia
+server = HTTP.serve!(HTTP.Handlers.compression_middleware(router), "127.0.0.1", 8080)
+```
+
+!!! warning
+    When a page contains both a secret and text that someone else can choose,
+    its compressed size can reveal the secret (the BREACH attack). Send such a
+    page with `Cache-Control: no-transform`.
+"""
+function compression_middleware(handler; min_length::Integer=1024, level::Integer=6)
+    min_length >= 0 || throw(ArgumentError("min_length must be >= 0"))
+    1 <= level <= 9 || throw(ArgumentError("level must be from 1 to 9"))
+    return _CompressionMiddleware(handler, Int64(min_length), Int(level))
+end
+
 """
     HTTP.getcookies(req) -> Vector{Cookie}
 
@@ -639,11 +700,11 @@ Return the cookies in the `Cookie` header of `req`.
 """
 getcookies(req) = get(() -> Cookies.cookies(req), req.context, :cookies)
 
-# `handlertimeout` and `logging_middleware` are documented public API but not
-# exported; mark them public on Julia versions that support the mechanism (the
-# source stays parseable on 1.10).
+# `compression_middleware`, `handlertimeout` and `logging_middleware` are
+# documented public API but not exported; mark them public on Julia versions
+# that support the mechanism (the source stays parseable on 1.10).
 @static if Base.VERSION >= v"1.11.0-DEV.469"
-    Core.eval(@__MODULE__, Expr(:public, :handlertimeout, :logging_middleware))
+    Core.eval(@__MODULE__, Expr(:public, :compression_middleware, :handlertimeout, :logging_middleware))
 end
 
 end

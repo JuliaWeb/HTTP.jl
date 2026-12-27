@@ -730,16 +730,34 @@ end
     return b + 0x20
 end
 
+# One byte per byte value: 1 if a token (RFC 9110 §5.6.2) may contain it.
+const _TOKEN_TABLE = String(UInt8[
+    (0x30 <= b <= 0x39 || 0x41 <= b <= 0x5a || 0x61 <= b <= 0x7a || b in codeunits("!#\$%&'*+-.^_`|~")) for b in 0x00:0xff
+])
+@inline _is_token_byte(b::UInt8)::Bool = @inbounds codeunit(_TOKEN_TABLE, Int(b) + 1) != 0x00
+
 function _valid_header_field_name(name::AbstractString)::Bool
     raw = name isa String ? (name::String) : String(name)
     isempty(raw) && return false
-    @inbounds for b in codeunits(raw)
-        (0x30 <= b <= 0x39 || 0x41 <= b <= 0x5a || 0x61 <= b <= 0x7a ||
-         b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 || b == 0x27 ||
-         b == 0x2a || b == 0x2b || b == 0x2d || b == 0x2e || b == 0x5e || b == 0x5f ||
-         b == 0x60 || b == 0x7c || b == 0x7e) || return false
+    for b in codeunits(raw)
+        _is_token_byte(b) || return false
     end
     return true
+end
+
+# Whether a field value can be sent as it is: no control bytes other than tabs,
+# and no space or tab at either end. Same answer as
+# `_normalize_header_field_value(value) === value`.
+function _is_normal_header_field_value(value::String)::Bool
+    bytes = codeunits(value)
+    isempty(bytes) && return true
+    @inbounds (bytes[1] == 0x20 || bytes[1] == 0x09 || bytes[end] == 0x20 || bytes[end] == 0x09) && return false
+    bad = false
+    @inbounds @simd for i in eachindex(bytes)
+        b = bytes[i]
+        bad |= ((b < 0x20) & (b != 0x09)) | (b == 0x7f)
+    end
+    return !bad
 end
 
 function _normalize_header_field_value(value::AbstractString)::Union{Nothing,String}
@@ -939,6 +957,9 @@ mutable struct Headers <: AbstractVector{Pair{String,String}}
 
     """Copy the pair storage of an existing `Headers`."""
     Headers(headers::Headers) = new(copy(headers.entries))
+
+    # Uses `entries` itself as the storage.
+    global _adopt_headers(entries::Vector{Pair{String,String}}) = new(entries)
 end
 
 function Headers(hint::Integer)
@@ -1062,6 +1083,22 @@ function mkheaders(headers_input)
     end
     return headers
 end
+
+function mkheaders(items::Vector{Pair{String,String}})
+    # Only neighbors with the same name need the joining that `appendheader` does.
+    for i in 2:length(items)
+        _ascii_equal_fold(first(items[i - 1]), first(items[i])) || continue
+        headers = Headers(length(items))
+        for item in items
+            appendheader(headers, item)
+        end
+        return headers
+    end
+    return _adopt_headers(copy(items))
+end
+
+# Headers that the caller's collection does not share.
+@inline _own_headers(items)::Headers = items isa Headers ? copy(items) : mkheaders(items)
 
 mkheaders(items::Tuple{Vararg{Union{Pair,Tuple}}}; kwargs...) =
     mkheaders(Base.Iterators.flatten((items, kwargs)))
@@ -1558,6 +1595,11 @@ struct _RequestTimeoutConfig
     expect_continue_timeout_ns::Int64
 end
 
+struct _CancelCallbacks
+    lock::ReentrantLock
+    list::Vector{Function}
+end
+
 """
     RequestContext(; deadline_ns=0)
 
@@ -1589,13 +1631,21 @@ mutable struct RequestContext
     cancel_message::Union{Nothing,String}
     metadata::Union{Nothing,Dict{Symbol,Any}}
     timeout_config::Union{Nothing,_RequestTimeoutConfig}
-    cancel_callbacks_lock::ReentrantLock
-    cancel_callbacks::Vector{Function}
+    # Made by the first `_on_cancel!` or `cancel!`. Most requests never need it.
+    @atomic cancel_callbacks::Union{Nothing,_CancelCallbacks}
+end
+
+function _cancel_callbacks!(ctx::RequestContext)::_CancelCallbacks
+    current = @atomic :acquire ctx.cancel_callbacks
+    current === nothing || return current
+    fresh = _CancelCallbacks(ReentrantLock(), Function[])
+    seen, swapped = @atomicreplace :acquire_release :acquire ctx.cancel_callbacks nothing => fresh
+    return swapped ? fresh : seen::_CancelCallbacks
 end
 
 function RequestContext(; deadline_ns::Integer=Int64(0))
     deadline_ns < 0 && throw(ArgumentError("deadline_ns must be >= 0"))
-    return RequestContext(Int64(deadline_ns), false, nothing, nothing, nothing, ReentrantLock(), Function[])
+    return RequestContext(Int64(deadline_ns), false, nothing, nothing, nothing, nothing)
 end
 
 """
@@ -1619,15 +1669,16 @@ takes effect, so a later call does not replace its `message`. `cancel!` does not
 throw itself.
 """
 function cancel!(ctx::RequestContext; message::AbstractString="request canceled")
-    lock(ctx.cancel_callbacks_lock)
+    registered = _cancel_callbacks!(ctx)
+    lock(registered.lock)
     callbacks = try
         canceled(ctx) && return ctx
         # Set the message before the flag, so a task that sees the flag sees the message.
         ctx.cancel_message = String(message)
         @atomic :release ctx.canceled_flag = true
-        copy(ctx.cancel_callbacks)
+        copy(registered.list)
     finally
-        unlock(ctx.cancel_callbacks_lock)
+        unlock(registered.lock)
     end
     for cb in callbacks
         try
@@ -1661,28 +1712,21 @@ helper used by the transport layer to interrupt in-flight reads/writes.
 callback must not wait for I/O or for a lock that I/O can hold.
 """
 function _on_cancel!(ctx::RequestContext, callback::Function)
-    if (@atomic :acquire ctx.canceled_flag)
-        try
-            # Not inlined, so a trimmed program compiles a method for this
-            # callback type that `cancel!` can call at run time. One such call
-            # in `_on_cancel!` is enough.
-            @noinline callback()
-        catch
-        end
-        return ctx
-    end
-    lock(ctx.cancel_callbacks_lock)
+    registered = _cancel_callbacks!(ctx)
+    lock(registered.lock)
     try
-        if (@atomic :acquire ctx.canceled_flag)
-            try
-                callback()
-            catch
-            end
-        else
-            push!(ctx.cancel_callbacks, callback)
+        if !canceled(ctx)
+            push!(registered.list, callback)
+            return ctx
         end
     finally
-        unlock(ctx.cancel_callbacks_lock)
+        unlock(registered.lock)
+    end
+    # As in cancel!, never call out while holding the callback lock.
+    try
+        # Keep a compiled method that cancel! can call in a trimmed program.
+        @noinline callback()
+    catch
     end
     return ctx
 end
@@ -1693,16 +1737,18 @@ end
 Remove a previously-registered cancellation callback if still present.
 """
 function _remove_cancel_callback!(ctx::RequestContext, callback::Function)
-    lock(ctx.cancel_callbacks_lock)
+    registered = @atomic :acquire ctx.cancel_callbacks
+    registered === nothing && return ctx
+    lock(registered.lock)
     try
-        for (idx, cb) in enumerate(ctx.cancel_callbacks)
+        for (idx, cb) in enumerate(registered.list)
             if cb === callback
-                deleteat!(ctx.cancel_callbacks, idx)
+                deleteat!(registered.list, idx)
                 break
             end
         end
     finally
-        unlock(ctx.cancel_callbacks_lock)
+        unlock(registered.lock)
     end
     return ctx
 end
@@ -2315,8 +2361,8 @@ function Response(
     response_body::B=EmptyBody();
     body=_NoBodyKeyword(),
     reason::AbstractString="",
-    headers=Headers(),
-    trailers=Headers(),
+    headers=(),
+    trailers=(),
     content_length::Integer=Int64(-1),
     proto_major::Integer=1,
     proto_minor::Integer=1,
@@ -2341,8 +2387,8 @@ function Response(
     return Response{typeof(actual_body)}(
         Int(status),
         String(reason),
-        copy(mkheaders(headers)),
-        copy(mkheaders(trailers)),
+        headers === () ? Headers() : _own_headers(headers),
+        trailers === () ? Headers() : _own_headers(trailers),
         actual_body,
         actual_content_length,
         UInt8(proto_major),

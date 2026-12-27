@@ -38,6 +38,16 @@ function run_http_trim_open_fileserver()::Nothing
         ranged = HT.servecontent(HT.Request("GET", "/", ["Range" => "bytes=0-3"]), collect(codeunits("<html>")))
         ranged.status == 206 || error("expected range response status 206")
         trim_body_string(ranged.body) == "<htm" || error("unexpected range response body")
+
+        # servecontent over a seekable IO without explicit size stays trim-safe.
+        io_ranged = HT.servecontent(HT.Request("GET", "/", ["Range" => "bytes=1-4"]), IOBuffer(collect(codeunits("abcdef"))))
+        io_ranged.status == 206 || error("expected IO range status 206")
+        trim_body_string(io_ranged.body) == "bcde" || error("unexpected IO range body")
+
+        # Direct servefile also returns a concrete union (EmptyBody / _SeekableResponseBody{IOStream}).
+        direct = HT.servefile(HT.Request("GET", "/assets/app.js"), joinpath(fixture_dir, "assets", "app.js"))
+        direct.status == 200 || error("expected direct servefile status 200")
+        chomp(trim_body_string(direct.body)) == "console.log('ok');" || error("unexpected direct servefile body")
     finally
         trim_shutdown_runtime()
     end
