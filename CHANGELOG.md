@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v2.19.0] - 2026-12-27
+
 ### Added
 - `HTTP.Handlers.static_dispatch()` lets a router call its handlers in a native
   executable built with `juliac --trim=safe`. Use it with `serve!` and register
@@ -38,6 +40,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Disabling precompile workloads now also skips HTTP's `localhost` lookup.
   This avoids starting a resolver thread when building a trimmed application
   from source with workloads disabled. ([#1598])
+
+## [v2.18.0] - 2026-12-21
+
+### Added
+- `close(server; timeout = seconds)` limits how long a shutdown waits for
+  requests in progress. By default the server waits until they finish, and a
+  timeout of zero closes the remaining connections at once. The limit also
+  covers HTTP/2 shutdown notices. ([#1601])
+- File responses and seekable IO bodies work in native executables built with
+  `juliac --trim=safe`. ([#1601])
+
+## [v2.17.2] - 2026-12-20
+
+### Changed
+- HTTP/1 servers use less memory to write response headers, and a buffered
+  response of up to 16 KiB goes out in one write with its headers. ([#1599])
+
+### Fixed
 - A response without `Content-Length` or chunking, such as one to an HTTP/1.0
   request, whose body fails partway now ends with a connection reset instead
   of a clean close, so the client sees it is incomplete (RFC 9112 §8). ([#1579])
@@ -1598,7 +1618,10 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
   `HTTP.request` and friends ([#619]).
 
 
-[Unreleased]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.17.1...HEAD
+[Unreleased]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.19.0...HEAD
+[v2.19.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.18.0...v2.19.0
+[v2.18.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.17.2...v2.18.0
+[v2.17.2]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.17.1...v2.17.2
 [v2.17.1]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.17.0...v2.17.1
 [v2.17.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.16.0...v2.17.0
 [v2.16.0]: https://github.com/JuliaWeb/HTTP.jl/compare/v2.15.3...v2.16.0
@@ -2015,3 +2038,5 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1596]: https://github.com/JuliaWeb/HTTP.jl/issues/1596
 [#1598]: https://github.com/JuliaWeb/HTTP.jl/issues/1598
 [#1516]: https://github.com/JuliaWeb/HTTP.jl/issues/1516
+[#1599]: https://github.com/JuliaWeb/HTTP.jl/issues/1599
+[#1601]: https://github.com/JuliaWeb/HTTP.jl/issues/1601
