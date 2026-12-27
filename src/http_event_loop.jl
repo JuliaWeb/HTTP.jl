@@ -281,6 +281,14 @@ function serve!(loop, me, c)::Bool
         fallback!(loop, c, input[1:n])
         return true
     end
+    return handle!(loop, me, c, request)
+end
+
+# Specialize on the body before entering the handler. Otherwise a catch
+# block can pass both a union of request types and an unknown exception to
+# error_task, which juliac cannot resolve statically.
+function handle!(loop, me, c, request::HTTP.Request{B})::Bool where {B}
+    server = loop.server
     standby = @atomic :acquire loop.standby
     (standby === nothing || standby.tid != Threads.threadid()) && queue_standby!(loop)
     number = loop.requests += 1
