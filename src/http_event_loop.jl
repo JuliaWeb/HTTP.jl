@@ -49,6 +49,7 @@ mutable struct Loop{F}
     next::Int
     ready::Int
     alarm::Int64
+    accept_delay_s::Float64
     draining::Bool
     # A positive request number publishes current and owner. Exactly one
     # of the owner, standby or monitor can exchange that number for POLLING.
@@ -101,7 +102,7 @@ function Loop(server::HTTP.Server{F}, control, listener) where {F}
         doorbell = IOPoll.FD(epoll_create(); is_stream=false, zero_read_is_eof=false)
         IOPoll.register!(doorbell)
         return Loop{F}(server, control, listener, listening, epoll, wakeup, doorbell,
-            Dict{Cint,Connection}(), Vector{EpollEvent}(undef, 128), 0, 0, NEVER, false,
+            Dict{Cint,Connection}(), Vector{EpollEvent}(undef, 128), 0, 0, NEVER, 0.0, false,
             POLLING, 0, nothing, nothing, nothing, Runner[], [Runner[] for _ in 1:Threads.maxthreadid()],
             false)
     catch
@@ -426,14 +427,15 @@ function accept_ready!(loop)
                     TCP._is_accept_retry_errno(err) && continue
                     throw(SystemError("accept", Int(err)))
                 end
+                HTTP.@try_ignore SocketOps.set_sockopt_int(fd, SocketOps.IPPROTO_TCP, SocketOps.TCP_NODELAY, 1)
+                HTTP.@try_ignore SocketOps.set_sockopt_int(fd, SocketOps.SOL_SOCKET, SocketOps.SO_KEEPALIVE, 1)
                 try
-                    SocketOps.set_sockopt_int(fd, SocketOps.IPPROTO_TCP, SocketOps.TCP_NODELAY, 1)
-                    SocketOps.set_sockopt_int(fd, SocketOps.SOL_SOCKET, SocketOps.SO_KEEPALIVE, 1)
                     watch(loop.epoll, fd, true)
                 catch
                     SocketOps.close_socket_nothrow(fd)
                     rethrow()
                 end
+                loop.accept_delay_s = 0.0
                 c = Connection(fd)
                 loop.connections[fd] = c
                 deadline!(loop, c, server.read_header_timeout_ns > 0 ? server.read_header_timeout_ns : server.read_timeout_ns)
@@ -442,7 +444,7 @@ function accept_ready!(loop)
     catch err
         err isa IOPoll.NetClosingError && return nothing
         err isa SystemError || rethrow()
-        HTTP._wait_after_accept_error(err, 0.0)
+        loop.accept_delay_s = HTTP._wait_after_accept_error(err, loop.accept_delay_s)
     end
     return nothing
 end
@@ -555,7 +557,7 @@ function run_loop(loop, me)
     return nothing
 end
 
-function release!(loop)
+function close_loop!(loop)
     for me in loop.runners
         notify(me.wake)
     end
@@ -566,9 +568,14 @@ function release!(loop)
     close(loop.doorbell)
     SocketOps.close_socket_nothrow(loop.wakeup)
     SocketOps.close_socket_nothrow(loop.epoll)
+    return nothing
+end
+
+function wait_runners!(loop)
     for me in loop.runners
         (@atomic me.detached) || wait(me.task)
     end
+    return nothing
 end
 
 function stop!(server, deadline)
@@ -595,7 +602,7 @@ function start!(server::HTTP.Server{F}, listener) where {F}
             push!(control.wakeups, loop.wakeup)
         end
     catch
-        foreach(release!, loops)
+        foreach(close_loop!, loops)
         rethrow()
     end
     return HTTP._start_server_task!(server) do ready
@@ -610,7 +617,8 @@ function start!(server::HTTP.Server{F}, listener) where {F}
         finally
             HTTP._close_listener!(server)
             @lock server.lock empty!(control.wakeups)
-            foreach(release!, loops)
+            foreach(close_loop!, loops)
+            foreach(wait_runners!, loops)
         end
     end
 end
