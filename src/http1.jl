@@ -953,14 +953,12 @@ end
     return !_valid_header_field_name(key) || !_is_normal_header_field_value(value)
 end
 
-# Appends a response head to `out` and returns true, or returns false and leaves
-# `out` alone when the general writer is needed. A body of known size needs only
-# a generated Content-Length.
-function _append_fixed_head!(out::Vector{UInt8}, response::Response)::Bool
-    entries = response.headers.entries
+# Returns `(head_bytes, reason, length_digits)` for a fixed-head response, or
+# `(-1, "", 0)` when any header needs the general writer.
+function _fixed_head_layout(response::Response)::Tuple{Int,String,Int}
     header_bytes = 0
-    for (key, value) in entries
-        _needs_general_writer(key, value) && return false
+    for (key, value) in response.headers.entries
+        _needs_general_writer(key, value) && return -1, "", 0
         header_bytes += ncodeunits(key) + ncodeunits(value) + 4
     end
     _check_response_body_unsent(response, nothing)
@@ -968,8 +966,10 @@ function _append_fixed_head!(out::Vector{UInt8}, response::Response)::Bool
     digits = ndigits(response.content_length)
     # The status is exactly three digits after _response_reason_phrase.
     n = sizeof("HTTP/1.1 000 \r\nContent-Length: \r\n\r\n") + ncodeunits(reason) + header_bytes + digits
-    pos = length(out) + 1
-    resize!(out, length(out) + n)
+    return n, reason, digits
+end
+
+function _fill_fixed_head!(out::Vector{UInt8}, pos::Int, response::Response, reason::String, digits::Int)::Nothing
     if response.status == 200 && isempty(response.reason)
         pos = _put_string!(out, pos, "HTTP/1.1 200 OK\r\n")
     else
@@ -979,7 +979,7 @@ function _append_fixed_head!(out::Vector{UInt8}, response::Response)::Bool
         pos = _put_string!(out, pos, reason)
         pos = _put_string!(out, pos, "\r\n")
     end
-    for (key, value) in entries
+    for (key, value) in response.headers.entries
         pos = _put_string!(out, pos, key)
         pos = _put_string!(out, pos, ": ")
         pos = _put_string!(out, pos, value)
@@ -988,7 +988,18 @@ function _append_fixed_head!(out::Vector{UInt8}, response::Response)::Bool
     pos = _put_string!(out, pos, "Content-Length: ")
     pos = _put_decimal!(out, pos, response.content_length, digits)
     pos = _put_string!(out, pos, "\r\n\r\n")
-    resize!(out, pos - 1)
+    return nothing
+end
+
+# Appends a response head to `out` and returns true, or returns false and leaves
+# `out` alone when the general writer is needed. A body of known size needs only
+# a generated Content-Length.
+function _append_fixed_head!(out::Vector{UInt8}, response::Response)::Bool
+    n, reason, digits = _fixed_head_layout(response)
+    n < 0 && return false
+    pos = length(out) + 1
+    resize!(out, length(out) + n)
+    _fill_fixed_head!(out, pos, response, reason, digits)
     return true
 end
 
@@ -1034,11 +1045,25 @@ end
 # written, for a response that cannot be sent. For an HTTP/1.0 peer
 # (`peer_http10`), a body that would be chunked is instead ended by closing the
 # connection (RFC 9112 §6.1).
-function _response_head(response::Response, response_to_head::Bool, peer_http10::Bool=false)::Tuple{Vector{UInt8},Bool,Headers,Bool}
+function _response_head(
+    response::Response,
+    response_to_head::Bool,
+    peer_http10::Bool=false,
+    buffer::Union{Nothing,Vector{UInt8}}=nothing,
+)::Tuple{Vector{UInt8},Bool,Headers,Bool}
     if !response_to_head && !peer_http10 && _has_fixed_head(response)
-        head = UInt8[]
-        # Only chunked writes consume trailers. No copy is needed here.
-        _append_fixed_head!(head, response) && return head, false, response.trailers, true
+        n, reason, digits = _fixed_head_layout(response)
+        if n >= 0
+            coalesced_body = response.content_length <= _BUFFERED_BODY_COALESCE_BYTES ? Int(response.content_length) : 0
+            head = if buffer !== nothing && n + coalesced_body <= _RESPONSE_WRITE_BUFFER_BYTES
+                resize!(buffer, n)
+            else
+                Vector{UInt8}(undef, n)
+            end
+            _fill_fixed_head!(head, 1, response, reason, digits)
+            # Only chunked writes consume trailers. No copy is needed here.
+            return head, false, response.trailers, true
+        end
     end
     headers = copy(response.headers)
     response_close = response.close || _should_close_connection(headers, response.proto_major, response.proto_minor)
@@ -1177,27 +1202,30 @@ struct _ScannedHead
     next::Int       # index of the first byte after the head
 end
 
-@inline _scanned_request(head::_ScannedHead, body::AbstractBody) = _request_nocopy(
+@inline _scanned_request(head::_ScannedHead, body::B) where {B<:AbstractBody} = _request_nocopy(
     head.method, head.target, head.headers, Headers(), body, head.host, head.content_length,
     UInt8(1), UInt8(1), head.close, RequestContext())
 
 # Common field names in a table without collisions, found by length and first and
 # last letter.
 @inline _name_slot(n::Int, first::UInt8, last::UInt8, k::UInt32)::Int =
-    Int(((UInt32(n) + (UInt32(first | 0x20) << 5) + (UInt32(last | 0x20) << 11)) * k) >> 25) + 1
+    Int((((n % UInt32) + (UInt32(first | 0x20) << 5) + (UInt32(last | 0x20) << 11)) * k) >> 25) + 1
 const _COMMON_NAME_FACTOR = let names = collect(keys(_COMMON_CANONICAL_HEADER_KEYS))
     slot(name, k) = _name_slot(ncodeunits(name), codeunit(name, 1), codeunit(name, ncodeunits(name)), k)
     first(k for k in UInt32(0x01000193):UInt32(2):typemax(UInt32) if allunique(slot(name, k) for name in names))
 end
 const _COMMON_NAME_TABLE = let table = fill("", 128)
     for name in keys(_COMMON_CANONICAL_HEADER_KEYS)
+        all(b -> 0x41 <= b <= 0x5a || 0x61 <= b <= 0x7a || b == 0x2d, codeunits(name)) ||
+            error("_COMMON_NAME_TABLE entries must contain only ASCII letters and '-'")
         table[_name_slot(ncodeunits(name), codeunit(name, 1), codeunit(name, ncodeunits(name)), _COMMON_NAME_FACTOR)] = name
     end
     table
 end
 
-# The canonical name for the `n` name bytes at `p`, without a new string when it
-# is a common one. The bytes are token bytes, so bit 0x20 only changes case.
+# The canonical name for the `n` token bytes at `p`, without a new string when
+# it is a common one. Table names contain only ASCII letters and `-`, so among
+# token bytes setting bit 0x20 matches only case.
 @inline function _scanned_name(p::Ptr{UInt8}, n::Int)::String
     name = @inbounds _COMMON_NAME_TABLE[_name_slot(n, unsafe_load(p), unsafe_load(p, n), _COMMON_NAME_FACTOR)]
     if ncodeunits(name) == n
@@ -1296,8 +1324,8 @@ function _scan_head(reader::_ConnReader, max_line_bytes::Int, max_header_bytes::
             while k > j && (unsafe_load(p, k - 1) == 0x20 || unsafe_load(p, k - 1) == 0x09)
                 k -= 1
             end
-            # Neighbors with the same name are joined.
-            ncodeunits(name) == ncodeunits(last_name) && _ascii_equal_fold(name, last_name) && return nothing
+            # Neighbors with the same name are joined. Both names are canonical.
+            name == last_name && return nothing
             last_name = name
             size = ncodeunits(name)
             if size == 4 && name == "Host"
