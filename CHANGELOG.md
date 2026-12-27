@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#1603])
 
 ### Fixed
+- Disabling precompile workloads now also skips HTTP's `localhost` lookup.
+  This avoids starting a resolver thread when building a trimmed application
+  from source with workloads disabled. ([#1598])
 - A response without `Content-Length` or chunking, such as one to an HTTP/1.0
   request, whose body fails partway now ends with a connection reset instead
   of a clean close, so the client sees it is incomplete (RFC 9112 §8). ([#1579])
@@ -2003,3 +2006,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1603]: https://github.com/JuliaWeb/HTTP.jl/issues/1603
 [#1604]: https://github.com/JuliaWeb/HTTP.jl/issues/1604
 [#1596]: https://github.com/JuliaWeb/HTTP.jl/issues/1596
+[#1598]: https://github.com/JuliaWeb/HTTP.jl/issues/1598
