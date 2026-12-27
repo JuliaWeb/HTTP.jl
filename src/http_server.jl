@@ -1367,12 +1367,77 @@ end
 
 @inline _drain_buffered(server, reader) = _uses_event_loop(server) && _conn_reader_available(reader) > 0
 
-# A connection handed over after the handler may already have its first
-# response, or have finished writing it. Keep the writer in this function so
-# precompile_server can compile the whole request path for a concrete handler.
+# Handle one buffered request and return whether the connection can be reused.
+# During an event-loop handoff the handler has already run. Specializing on
+# Some(response) keeps that result separate from the response types of later
+# requests, so juliac can resolve the writer for each type. A handler returning
+# nothing is an invalid response, distinct from a handler that has yet to run.
+function _serve_h1_request!(server::Server, tracked::_ServerConn, request::Request,
+                            write_buffer::Vector{UInt8}, pending::Union{Nothing,Some}=nothing)::Bool
+    if pending === nothing
+        handler_request = try
+            _write_continue_before_buffering!(tracked.conn, request, server.max_body_bytes)
+            _buffer_server_request(request, server.max_body_bytes)
+        catch err
+            status = _server_error_status(err)
+            _try_write_server_error!(tracked.conn, request, status === nothing ? 500 : status::Int)
+            return false
+        end
+        response = try
+            _call_request_handler(server, handler_request)
+        catch err
+            _log_handler_error(err, catch_backtrace(), request, tracked.conn)
+            _try_write_server_error!(tracked.conn, request, 500)
+            return false
+        end
+    else
+        handler_request = request
+        response = something(pending)
+    end
+    if !(response isa Response)
+        @error "server handler must return HTTP.Response, got $(typeof(response))"
+        _try_write_server_error!(tracked.conn, request, 500)
+        return false
+    end
+    # A handler can share a response across requests. Keep request state separate.
+    # Build the head before writing anything, so that a response
+    # that cannot be sent, such as one whose streaming body was
+    # already sent (#1333) or one with an invalid header, gets 500.
+    peer_http10 = handler_request.proto_minor == UInt8(0)
+    head, use_chunked, trailer_values, allows_body = try
+        _response_head(response, _is_head_request(handler_request), peer_http10, write_buffer)
+    catch err
+        _log_handler_error(err, catch_backtrace(), request, tracked.conn)
+        _close_response_body!(response)
+        _try_write_server_error!(tracked.conn, request, 500)
+        return false
+    end
+    _set_write_deadline!(server, tracked.conn)
+    try
+        _write_response_parts!(tracked.conn, head, response, use_chunked, trailer_values, allows_body, write_buffer)
+    catch err
+        # The head may be out, so close the connection and leave the
+        # body unfinished; reset it when the body is close-delimited.
+        # An error that is not the connection's came from the
+        # response body, such as a failing body callback.
+        _is_conn_write_error(err::Exception) || _log_handler_error(err, catch_backtrace(), request, tracked.conn)
+        allows_body && !use_chunked && response.content_length < 0 && _reset_server_transport!(tracked.conn)
+        return false
+    finally
+        _close_response_body!(response)
+    end
+    _clear_deadlines!(server, tracked.conn)
+    if _request_wants_close(handler_request) || _response_wants_close(response)
+        return false
+    end
+    # A body sent without a length or chunking ends only when the connection closes.
+    allows_body && !use_chunked && response.content_length < 0 && _response_has_body(response) && return false
+    return true
+end
+
 function _serve_h1_conn!(
     server::Server, tracked::_ServerConn, reader_source, header_deadline_armed::Bool=false,
-    pending::Union{Nothing,Tuple}=nothing, after_reply::Bool=false,
+    after_reply::Bool=false,
 )::Nothing
     reader = _ConnReader(reader_source)
     write_buffer = UInt8[]
@@ -1392,39 +1457,35 @@ function _serve_h1_conn!(
                     end
                 end
             end
-            if pending === nothing
-                _server_shutting_down(server) && !_drain_buffered(server, reader) && return nothing
-                header_deadline_armed || _set_read_deadline_for_header!(server, tracked.conn)
-                header_deadline_armed = false
-                request = try
-                    # A peer that closes before its first byte sent no request, so it
-                    # gets no 400. Later requests were checked the same way after the
-                    # previous response, and arrive with bytes already buffered.
-                    _conn_reader_available(reader) == 0 && _fill_conn_reader!(reader) == 0 && return nothing
-                    read_request(reader; max_header_bytes=server.max_header_bytes)
-                catch err
-                    action = _classify_server_conn_error(err::Exception)
-                    status = _server_error_status(err)
-                    status === nothing || _try_write_server_error!(tracked.conn, nothing, status::Int)
-                    if action != _SERVER_CONN_ERR_RETHROW
-                        return nothing
-                    end
-                    rethrow(err)
-                end
-                _set_conn_state!(tracked, _ConnState.ACTIVE)
-                # HTTP/2 arrives as h2c or over TLS ALPN, never as an HTTP/1 request line.
-                if request.proto_major != UInt8(1)
-                    _try_write_server_error!(tracked.conn, request, 505)
+            _server_shutting_down(server) && !_drain_buffered(server, reader) && return nothing
+            header_deadline_armed || _set_read_deadline_for_header!(server, tracked.conn)
+            header_deadline_armed = false
+            request = try
+                # A peer that closes before its first byte sent no request, so it
+                # gets no 400. Later requests were checked the same way after the
+                # previous response, and arrive with bytes already buffered.
+                _conn_reader_available(reader) == 0 && _fill_conn_reader!(reader) == 0 && return nothing
+                read_request(reader; max_header_bytes=server.max_header_bytes)
+            catch err
+                action = _classify_server_conn_error(err::Exception)
+                status = _server_error_status(err)
+                status === nothing || _try_write_server_error!(tracked.conn, nothing, status::Int)
+                if action != _SERVER_CONN_ERR_RETHROW
                     return nothing
                 end
-                if _request_has_unsupported_expect(request)
-                    _try_write_server_error!(tracked.conn, request, 417)
-                    return nothing
-                end
-                _set_read_deadline_for_body!(server, tracked.conn)
-            else
-                request = pending[1]
+                rethrow(err)
             end
+            _set_conn_state!(tracked, _ConnState.ACTIVE)
+            # HTTP/2 arrives as h2c or over TLS ALPN, never as an HTTP/1 request line.
+            if request.proto_major != UInt8(1)
+                _try_write_server_error!(tracked.conn, request, 505)
+                return nothing
+            end
+            if _request_has_unsupported_expect(request)
+                _try_write_server_error!(tracked.conn, request, 417)
+                return nothing
+            end
+            _set_read_deadline_for_body!(server, tracked.conn)
             if server.stream
                 stream = Stream(server, tracked, request)
                 # Expose the per-connection reader so a stream handler can hand
@@ -1489,66 +1550,8 @@ function _serve_h1_conn!(
                     return nothing
                 end
             else
-                if pending === nothing
-                    handler_request = try
-                        _write_continue_before_buffering!(tracked.conn, request, server.max_body_bytes)
-                        _buffer_server_request(request, server.max_body_bytes)
-                    catch err
-                        status = _server_error_status(err)
-                        _try_write_server_error!(tracked.conn, request, status === nothing ? 500 : status::Int)
-                        return nothing
-                    end
-                    response = try
-                        _call_request_handler(server, handler_request)
-                    catch err
-                        _log_handler_error(err, catch_backtrace(), request, tracked.conn)
-                        _try_write_server_error!(tracked.conn, request, 500)
-                        return nothing
-                    end
-                else
-                    handler_request, response = pending
-                    pending = nothing
-                end
-                if !(response isa Response)
-                    @error "server handler must return HTTP.Response, got $(typeof(response))"
-                    _try_write_server_error!(tracked.conn, request, 500)
-                    return nothing
-                end
-                # A handler may return one response for many requests at once: never store request state on it.
-                response_obj = response::Response
-                # Build the head before writing anything, so that a response
-                # that cannot be sent, such as one whose streaming body was
-                # already sent (#1333) or one with an invalid header, gets 500.
-                peer_http10 = handler_request.proto_minor == UInt8(0)
-                head, use_chunked, trailer_values, allows_body = try
-                    _response_head(response_obj, _is_head_request(handler_request), peer_http10, write_buffer)
-                catch err
-                    _log_handler_error(err, catch_backtrace(), request, tracked.conn)
-                    _close_response_body!(response_obj)
-                    _try_write_server_error!(tracked.conn, request, 500)
-                    return nothing
-                end
-                _set_write_deadline!(server, tracked.conn)
-                try
-                    _write_response_parts!(tracked.conn, head, response_obj, use_chunked, trailer_values, allows_body, write_buffer)
-                catch err
-                    # The head may be out, so close the connection and leave the
-                    # body unfinished; reset it when the body is close-delimited.
-                    # An error that is not the connection's came from the
-                    # response body, such as a failing body callback.
-                    _is_conn_write_error(err::Exception) || _log_handler_error(err, catch_backtrace(), request, tracked.conn)
-                    allows_body && !use_chunked && response_obj.content_length < 0 && _reset_server_transport!(tracked.conn)
-                    return nothing
-                finally
-                    _close_response_body!(response_obj)
-                end
-                _clear_deadlines!(server, tracked.conn)
+                _serve_h1_request!(server, tracked, request, write_buffer) || return nothing
                 _server_shutting_down(server) && !_drain_buffered(server, reader) && return nothing
-                if _request_wants_close(handler_request) || _response_wants_close(response_obj)
-                    return nothing
-                end
-                # A body sent without a length or chunking ends only when the connection closes.
-                allows_body && !use_chunked && response_obj.content_length < 0 && _response_has_body(response_obj) && return nothing
             end
             after_reply = true
         end

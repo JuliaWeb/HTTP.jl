@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `HTTP.Handlers.static_dispatch()` lets a router call its handlers in a native
   executable built with `juliac --trim=safe`. Use it with `serve!` and register
-  routes when the application starts. ([#1516])
+  routes when the application starts. Both HTTP/1 server modes support
+  handlers that declare several possible response types. ([#1516])
 - `HTTP.Handlers.compression_middleware` compresses responses such as JSON and
   HTML for clients that accept gzip. It also compresses streamed bodies,
   including files served by `HTTP.fileserver`, and adjusts cache headers and

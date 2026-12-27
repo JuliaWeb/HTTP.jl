@@ -98,11 +98,12 @@ function trim_expect(response::String, status::String, body::String)::Nothing
     return nothing
 end
 
-function run_http_trim_router_server()::Nothing
+function run_http_trim_router_server(event_loop::Bool)::Nothing
     server = nothing
     try
         router = trim_build_router()
-        server = HT.serve!(req -> router(req)::TrimRouteResponse, "127.0.0.1", 0; listenany = true)
+        server = HT.serve!(req -> router(req)::TrimRouteResponse, "127.0.0.1", 0;
+            listenany = true, event_loop = event_loop)
         port = HT.port(server)
         trim_expect(trim_router_exchange(port, "GET", "/v1/live"), "200 OK", "hello")
         startswith(trim_router_exchange(port, "GET", "/crash"), "HTTP/1.1 500 ") || error("expected 500 from a failing handler")
@@ -118,15 +119,19 @@ function run_http_trim_router_server()::Nothing
         trim_expect(trim_router_exchange(port, "GET", "/v1/missing"; headers = "X-User: ada\r\n"), "404 Not Found", "")
         trim_expect(trim_router_exchange(port, "POST", "/v1/me"; headers = "X-User: ada\r\n"), "405 Method Not Allowed", "")
     finally
-        server === nothing || close(server::HT.Server)
-        trim_shutdown_runtime()
+        server === nothing || close(server::HT.Server; timeout = 5.0)
     end
     return nothing
 end
 
 function @main(args::Vector{String})::Cint
     _ = args
-    run_http_trim_router_server()
+    try
+        run_http_trim_router_server(false)
+        HT._EVENT_LOOP_SUPPORTED && run_http_trim_router_server(true)
+    finally
+        trim_shutdown_runtime()
+    end
     return 0
 end
 

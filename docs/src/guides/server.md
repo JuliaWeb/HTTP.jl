@@ -299,6 +299,10 @@ Precompiled packages cannot store the function pointers, and compiling
 handlers at registration adds startup time. Stream handlers passed to
 `HTTP.listen!` require a plain router.
 
+If a handler throws, the router throws the same value on the Julia side
+of the compiled call. To log the original backtrace, catch and log the
+error inside the handler or its middleware.
+
 ### Request logging
 
 `HTTP.Handlers.logging_middleware` wraps a handler and logs one record per
