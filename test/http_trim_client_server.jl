@@ -1,12 +1,12 @@
 include("trim_workload_common.jl")
 
-function run_http_trim_client_server()::Nothing
+function run_http_trim_client_server(event_loop::Bool=false)::Nothing
     server = nothing
     try
         # Three response body types, as a framework's handler returns: with
         # the server's own 500 response, the HTTP/1 and HTTP/2 writes must
         # stay statically dispatched for each of them.
-        server = HT.serve!("127.0.0.1", 0; listenany = true) do request
+        server = HT.serve!("127.0.0.1", 0; listenany = true, event_loop = event_loop) do request
             request.method == "GET" || return trim_text_response("missing"; status = 404)
             request.target == "/string" && return HT.Response(200, "hello")
             request.target == "/bytes" && return HT.Response(200, collect(codeunits("hello")))
@@ -35,9 +35,6 @@ function run_http_trim_client_server()::Nothing
     finally
         # graceful close: also notifies open HTTP/2 connections to shut down
         server === nothing || close(server::HT.Server; timeout = 5.0)
-        yield()
-        GC.gc()
-        HTTP.@try_ignore Reseau.IOPoll.shutdown!()
     end
     return nothing
 end
@@ -154,11 +151,17 @@ end
 
 function @main(args::Vector{String})::Cint
     _ = args
-    # Before the client/server run, which shuts the Reseau runtime down.
-    run_http_trim_stream_body_reads()
-    run_http_trim_streamhandler()
-    run_http_trim_compression()
-    run_http_trim_client_server()
+    try
+        run_http_trim_stream_body_reads()
+        run_http_trim_streamhandler()
+        run_http_trim_compression()
+        HT._EVENT_LOOP_SUPPORTED && run_http_trim_client_server(true)
+        run_http_trim_client_server()
+    finally
+        yield()
+        GC.gc()
+        HTTP.@try_ignore Reseau.IOPoll.shutdown!()
+    end
     return 0
 end
 

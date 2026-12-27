@@ -58,6 +58,11 @@ include("http_server.jl")
 include("http_server_files.jl")
 include("http_server_streams.jl")
 include("http2_server.jl")
+@static if _EVENT_LOOP_SUPPORTED
+    include("http_event_loop.jl")
+    _start_event_loops!(server, listener) = _EventLoop.start!(server, listener)
+    _stop_loops!(server, deadline) = _EventLoop.stop!(server, deadline)
+end
 include("http_stream.jl")
 include("http_zlib.jl")
 include("http_compression.jl")
