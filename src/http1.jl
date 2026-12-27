@@ -991,18 +991,6 @@ function _fill_fixed_head!(out::Vector{UInt8}, pos::Int, response::Response, rea
     return nothing
 end
 
-# Appends a response head to `out` and returns true, or returns false and leaves
-# `out` alone when the general writer is needed. A body of known size needs only
-# a generated Content-Length.
-function _append_fixed_head!(out::Vector{UInt8}, response::Response)::Bool
-    n, reason, digits = _fixed_head_layout(response)
-    n < 0 && return false
-    pos = length(out) + 1
-    resize!(out, length(out) + n)
-    _fill_fixed_head!(out, pos, response, reason, digits)
-    return true
-end
-
 @inline function _has_fixed_head(response::Response)::Bool
     return !response.close && response.content_length >= 0 &&
         response.proto_major == 1 && response.proto_minor == 1 && _body_allowed_for_status(response.status) &&
@@ -1017,12 +1005,20 @@ end
     return nothing
 end
 
-# Append one complete response, leaving the buffer untouched if the general writer is needed.
+# Append one complete response, leaving the buffer untouched if the general
+# writer is needed or the reply would enlarge a retained write buffer.
 function _append_small_reply!(out::Vector{UInt8}, response::Response)::Bool
     _has_fixed_head(response) && response.content_length <= _BUFFERED_BODY_COALESCE_BYTES || return false
-    _append_fixed_head!(out, response) || return false
+    n, reason, digits = _fixed_head_layout(response)
+    (n < 0 || n + response.content_length > _RESPONSE_WRITE_BUFFER_BYTES) && return false
     body = response.body
-    body isa Union{String,Vector{UInt8}} && _append_bytes!(out, body)
+    body_len = body isa Union{String,Vector{UInt8}} ? sizeof(body) : 0
+    pos = length(out) + 1
+    resize!(out, length(out) + n + body_len)
+    _fill_fixed_head!(out, pos, response, reason, digits)
+    if body isa Union{String,Vector{UInt8}} && body_len > 0
+        GC.@preserve out body unsafe_copyto!(pointer(out, pos + n), pointer(body), body_len)
+    end
     return true
 end
 
@@ -1391,7 +1387,7 @@ function _scan_request(buf::Vector{UInt8}, stop::Int, max_header_bytes::Int, max
     size = head.content_length
     size == stop - head.next + 1 || return nothing
     max_body_bytes > 0 && size > max_body_bytes && return nothing
-    (hasheader(head.headers, "Expect") || hasheader(head.headers, "Upgrade") ||
+    (haskey(head.headers, "Expect") || haskey(head.headers, "Upgrade") ||
         headercontains(head.headers, "Connection", "upgrade")) && return nothing
     size == 0 && return _scanned_request(head, EmptyBody())
     return _scanned_request(head, BytesBody(buf[head.next:stop]))
