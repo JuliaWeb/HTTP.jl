@@ -277,7 +277,9 @@ function _compress_response(request::Request, response::Response, min_length::In
     etag = _header_etag(headers)
     isempty(etag) || startswith(etag, "W/") || setheader(headers, "ETag", "W/" * etag)
     # A 304 or a HEAD without the GET body cannot tell us its encoded size.
-    if metadata_only
+    # Make the empty case explicit so trimming never constructs a gzip
+    # stream for a Response{EmptyBody}.
+    if metadata_only || response.body isa EmptyBody
         return _response_with_body(response, headers, response.body, Int64(-1))
     end
     _check_response_body_unsent(response, request)
