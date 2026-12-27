@@ -35,9 +35,6 @@ function run_http_trim_client_server(event_loop::Bool=false)::Nothing
     finally
         # graceful close: also notifies open HTTP/2 connections to shut down
         server === nothing || close(server::HT.Server; timeout = 5.0)
-        yield()
-        GC.gc()
-        HTTP.@try_ignore Reseau.IOPoll.shutdown!()
     end
     return nothing
 end
@@ -154,12 +151,17 @@ end
 
 function @main(args::Vector{String})::Cint
     _ = args
-    # Before the client/server run, which shuts the Reseau runtime down.
-    run_http_trim_stream_body_reads()
-    run_http_trim_streamhandler()
-    run_http_trim_compression()
-    HT._EVENT_LOOP_SUPPORTED && run_http_trim_client_server(true)
-    run_http_trim_client_server()
+    try
+        run_http_trim_stream_body_reads()
+        run_http_trim_streamhandler()
+        run_http_trim_compression()
+        HT._EVENT_LOOP_SUPPORTED && run_http_trim_client_server(true)
+        run_http_trim_client_server()
+    finally
+        yield()
+        GC.gc()
+        HTTP.@try_ignore Reseau.IOPoll.shutdown!()
+    end
     return 0
 end
 

@@ -2,7 +2,6 @@ module EventLoopTests
 
 using HTTP, Reseau, Test, Logging
 const TCP = Reseau.TCP
-const W = HTTP.WebSockets
 const GET = "GET / HTTP/1.1\r\nHost: x\r\n"
 const FINAL = "Connection: close\r\n\r\n"
 const OK = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
@@ -59,8 +58,31 @@ function handler(req)
 end
 
 @testset "Experimental event loop" begin
+    @testset "scan_request and small reply guards" begin
+        # Empty Expect/Upgrade headers must not bypass regular-server handling.
+        for raw in (
+            GET * "Expect:\r\n\r\n",
+            GET * "Expect:\r\nX-A: 1\r\nExpect: 100-continue\r\n\r\n",
+            GET * "Upgrade:\r\n\r\n",
+            GET * "Upgrade: h2c\r\n\r\n",
+            GET * "Connection: upgrade\r\n\r\n",
+        )
+            buf = Vector{UInt8}(codeunits(raw))
+            @test HTTP._scan_request(buf, length(buf), 1024, Int64(1024)) === nothing
+        end
+        # Large response heads must not enlarge a runner's retained output buffer.
+        out = UInt8[]
+        @test HTTP._append_small_reply!(out, HTTP.Response(200, "ok"))
+        @test String(out) == OK
+        empty!(out)
+        large_head = HTTP.Response(200, ["X-Pad" => repeat("a", HTTP._RESPONSE_WRITE_BUFFER_BYTES)], "ok")
+        @test !HTTP._append_small_reply!(out, large_head)
+        @test isempty(out)
+    end
+
     if !HTTP._EVENT_LOOP_SUPPORTED
         @test_throws ArgumentError HTTP.serve!(handler, 0; event_loop=true)
+        @test_throws ArgumentError HTTP.serve(handler, 0; event_loop=true)
         @test_skip HTTP._EVENT_LOOP_SUPPORTED
     else
         @testset "HTTP/1 and handover" begin
@@ -79,6 +101,10 @@ end
                 end
                 @test exchange(s, post * "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n" * GET * FINAL) == OK^2
                 @test startswith(exchange(s, GET * "Expect: unknown\r\n\r\n"), "HTTP/1.1 417")
+                @test startswith(exchange(s, GET * "Expect:\r\n\r\n"), "HTTP/1.1 417")
+                @test startswith(exchange(s, GET * "Expect:\r\nX-A: 1\r\nExpect: 100-continue\r\n\r\n"), "HTTP/1.1 417")
+                @test startswith(exchange(s, post * "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"), "HTTP/1.1 400")
+                @test exchange(s, GET * "Upgrade: h2c\r\nConnection: Upgrade, close\r\n\r\n") == OK
                 c = connect(s)
                 try
                     write(c, "POST / HT")
@@ -155,7 +181,7 @@ end
             end
         end
 
-        @testset "cleartext HTTP/2, WebSocket and TLS" begin
+        @testset "cleartext HTTP/2 and TLS" begin
             withserver(handler) do s
                 c = connect(s)
                 try
@@ -169,21 +195,6 @@ end
                 finally
                     close(c)
                 end
-            end
-            s = HTTP.listen!(0; event_loop=true) do stream
-                W.upgrade(stream) do ws
-                    for msg in ws
-                        W.send(ws, msg)
-                    end
-                end
-            end
-            try
-                W.open("ws://127.0.0.1:$(HTTP.port(s))/") do ws
-                    W.send(ws, "hello")
-                    @test W.receive(ws) == "hello"
-                end
-            finally
-                HTTP.forceclose(s)
             end
             tls = Reseau.TLS.listen("tcp", "127.0.0.1:0", Reseau.TLS.Config(verify_peer=false,
                 cert_file=joinpath(@__DIR__, "resources", "unittests.crt"),
@@ -208,9 +219,8 @@ end
                     close(c)
                 end
             end
-            # A short body still takes the fast writer. Make the head larger
-            # than the socket buffer to force a partial write and verify that
-            # the regular server finishes it exactly once and keeps reading.
+            # A response whose head exceeds the retained buffer cap falls back
+            # to the regular writer and still keeps the connection usable.
             withserver(req -> req.target == "/big" ?
                     HTTP.Response(200, ["X-Pad" => large], "ok") : handler(req)) do s
                 c = connect(s)
@@ -222,6 +232,34 @@ end
                     @test String(read(c)) == OK
                 finally
                     close(c)
+                end
+            end
+            # A small reply that gets a partial nonblocking send hands off the
+            # remaining bytes to the regular server without repeating the head.
+            withserver(handler) do s
+                listener = TCP.listen(TCP.loopback_addr(0))
+                client = TCP.connect(TCP.addr(listener))
+                try
+                    fd = Reseau.IOPoll.accept!(listener.fd.pfd, listener.fd.family, listener.fd.sotype)[1]
+                    ctrl = HTTP._LoopControl(Cint[], 0, 0, Base.Event(true))
+                    loop = HTTP._EventLoop.Loop(s, ctrl, listener)
+                    try
+                        HTTP._EventLoop.watch(loop.epoll, fd, true)
+                        conn_state = HTTP._EventLoop.Connection(fd)
+                        loop.connections[fd] = conn_state
+                        reply = Vector{UInt8}(codeunits(OK))
+                        n = GC.@preserve reply Reseau.SocketOps.send_to!(fd, pointer(reply), UInt(10), HTTP._EventLoop.MSG_NOSIGNAL)
+                        @test n == 10
+                        HTTP._EventLoop.finish_write!(loop, conn_state, reply, Int(n), Int64(0), false)
+                        @test String(read(client, sizeof(OK))) == OK
+                        write(client, GET * FINAL)
+                        @test String(read(client)) == OK
+                    finally
+                        HTTP._EventLoop.close_loop!(loop)
+                    end
+                finally
+                    close(client)
+                    close(listener)
                 end
             end
         end

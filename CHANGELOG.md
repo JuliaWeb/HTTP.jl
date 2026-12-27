@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTML for clients that accept gzip. It also compresses streamed bodies,
   including files served by `HTTP.fileserver`, and adjusts cache headers and
   body lengths. ([#654])
+- `HTTP.serve!` and `HTTP.serve` accept an experimental `event_loop = true`
+  keyword (off by default) for plain TCP servers on Linux x86-64 and ARM64.
+  One task per default worker thread polls sockets and handles small HTTP/1
+  requests directly, handing off waiting, streaming, split, pipelined, upgrade,
+  and HTTP/2 connections to the regular server. ([#1604])
 
 ### Changed
 - Servers use less CPU and memory per HTTP/1 request. A complete, ordinary
@@ -1993,3 +1998,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1593]: https://github.com/JuliaWeb/HTTP.jl/issues/1593
 [#1592]: https://github.com/JuliaWeb/HTTP.jl/issues/1592
 [#1603]: https://github.com/JuliaWeb/HTTP.jl/issues/1603
+[#1604]: https://github.com/JuliaWeb/HTTP.jl/issues/1604

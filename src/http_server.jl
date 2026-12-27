@@ -1696,12 +1696,11 @@ end
 Start an HTTP server in the background and return its [`Server`](@ref).
 `handler(stream::Stream)` reads each request from the [`Stream`](@ref) and
 writes the response to it. `listen!` takes the keywords of [`serve!`](@ref)
-except `max_body_bytes`, since a stream handler reads the body itself.
-Stream handlers always use the regular server, even with `event_loop=true`.
+except `max_body_bytes`, since a stream handler reads the body itself, and
+`event_loop`.
 """
 function listen!(
     handler::F, host::AbstractString="127.0.0.1", port_num::Integer=8080;
-    event_loop::Bool=false,
     read_timeout_ns::Integer=Int64(0),
     read_header_timeout_ns::Integer=Int64(0),
     write_timeout_ns::Integer=Int64(0),
@@ -1721,7 +1720,6 @@ function listen!(
     reuseaddr::Bool=true,
     backlog::Integer=128,
 ) where {F}
-    event_loop && _check_event_loop()
     effective_read_timeout_ns, effective_read_header_timeout_ns, effective_write_timeout_ns, effective_idle_timeout_ns =
         _resolve_server_timeouts(read_timeout_ns, read_timeout, read_header_timeout_ns, read_header_timeout, write_timeout_ns, write_timeout, idle_timeout_ns, idle_timeout, readtimeout)
     _warn_server_verbose_compat(verbose)
@@ -1747,7 +1745,6 @@ end
 
 function listen!(
     handler::F, port_num::Integer;
-    event_loop::Bool=false,
     read_timeout_ns::Integer=Int64(0),
     read_header_timeout_ns::Integer=Int64(0),
     write_timeout_ns::Integer=Int64(0),
@@ -1771,7 +1768,6 @@ function listen!(
         handler,
         "127.0.0.1",
         port_num;
-        event_loop=event_loop,
         read_timeout_ns=read_timeout_ns,
         read_header_timeout_ns=read_header_timeout_ns,
         write_timeout_ns=write_timeout_ns,
@@ -1795,7 +1791,6 @@ end
 
 function listen!(
     handler::F, listener::Union{TCP.Listener,TLS.Listener};
-    event_loop::Bool=false,
     read_timeout_ns::Integer=Int64(0),
     read_header_timeout_ns::Integer=Int64(0),
     write_timeout_ns::Integer=Int64(0),
@@ -1815,7 +1810,6 @@ function listen!(
     reuseaddr::Bool=true,
     backlog::Integer=128,
     ) where {F}
-    event_loop && _check_event_loop(listener)
     effective_read_timeout_ns, effective_read_header_timeout_ns, effective_write_timeout_ns, effective_idle_timeout_ns =
         _resolve_server_timeouts(read_timeout_ns, read_timeout, read_header_timeout_ns, read_header_timeout, write_timeout_ns, write_timeout, idle_timeout_ns, idle_timeout, readtimeout)
     _warn_server_verbose_compat(verbose)
@@ -1877,14 +1871,15 @@ Julia's `:interactive` thread pool; see [`Server`](@ref).
 
 # Keywords
 
-- Set `event_loop=true` (experimental, off by default) to poll plain TCP
-  connections on Linux x86-64 or ARM64. Each worker in Julia's default pool
-  gets a loop. One task can handle many requests, but each handler call gets
-  fresh task-local storage. Another task can take over polling when a handler
-  waits or keeps a worker busy. Its connection then stays with the regular
-  server, as do split or pipelined requests, upgrades, HTTP/2 and streaming
-  responses.
-  TLS listeners and unsupported platforms raise `ArgumentError` at startup.
+- `event_loop = false` (experimental): poll plain TCP connections on Linux
+  x86-64 or ARM64 with one event loop per worker in Julia's `:default` thread
+  pool, instead of one task per connection on `:interactive`. One task handles
+  many requests, with fresh task-local storage per call. When a handler yields
+  or keeps a worker busy, another task takes over polling and that connection
+  stays with the regular server, as do split or pipelined requests, upgrades,
+  HTTP/2, and streaming responses. A non-yielding handler needs at least two
+  default threads for polling to continue. TLS listeners and unsupported
+  platforms throw `ArgumentError` at startup.
 - `read_header_timeout`, `read_timeout`, `write_timeout`, `idle_timeout`:
   timeouts in seconds, all off by default. Each also has a nanosecond form
   ending in `_ns`, such as `read_timeout_ns`. `read_header_timeout` limits
