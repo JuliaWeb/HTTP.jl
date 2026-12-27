@@ -929,7 +929,7 @@ const _RESPONSE_WRITE_BUFFER_BYTES = 2 * _BUFFERED_BODY_COALESCE_BYTES
 
 @inline function _put_string!(buf::Vector{UInt8}, pos::Int, s::String)
     n = ncodeunits(s)
-    checkbounds(buf, pos:pos+n-1)
+    (pos >= 1 && pos + n - 1 <= length(buf)) || throw(BoundsError(buf, pos:pos+n-1))
     GC.@preserve s buf unsafe_copyto!(pointer(buf, pos), pointer(s), n)
     return pos + n
 end
@@ -942,17 +942,23 @@ end
     return pos + n
 end
 
-# A fixed body needs only a generated Content-Length. Leave headers that
-# require rewriting, framing choices or connection handling to the general
-# writer. Use the same validators and reason phrases on both paths.
-function _fixed_response_head(response::Response)
+# Whether a response header needs the general writer: framing and connection
+# headers, and those that must be rewritten or rejected.
+@inline function _needs_general_writer(key::String, value::String)::Bool
+    n = ncodeunits(key)
+    (n == 10 && _ascii_equal_fold(key, "Connection")) && return true
+    (n == 14 && _ascii_equal_fold(key, "Content-Length")) && return true
+    (n == 17 && _ascii_equal_fold(key, "Transfer-Encoding")) && return true
+    (n == 7 && _ascii_equal_fold(key, "Trailer")) && return true
+    return !_valid_header_field_name(key) || !_is_normal_header_field_value(value)
+end
+
+# Returns `(head_bytes, reason, length_digits)` for a fixed-head response, or
+# `(-1, "", 0)` when any header needs the general writer.
+function _fixed_head_layout(response::Response)::Tuple{Int,String,Int}
     header_bytes = 0
     for (key, value) in response.headers.entries
-        if _ascii_equal_fold(key, "Transfer-Encoding") || _ascii_equal_fold(key, "Connection") ||
-           _ascii_equal_fold(key, "Trailer") || _ascii_equal_fold(key, "Content-Length") ||
-           !_valid_header_field_name(key) || _normalize_header_field_value(value) !== value
-            return nothing
-        end
+        _needs_general_writer(key, value) && return -1, "", 0
         header_bytes += ncodeunits(key) + ncodeunits(value) + 4
     end
     _check_response_body_unsent(response, nothing)
@@ -960,27 +966,43 @@ function _fixed_response_head(response::Response)
     digits = ndigits(response.content_length)
     # The status is exactly three digits after _response_reason_phrase.
     n = sizeof("HTTP/1.1 000 \r\nContent-Length: \r\n\r\n") + ncodeunits(reason) + header_bytes + digits
-    buf = Vector{UInt8}(undef, n)
+    return n, reason, digits
+end
+
+function _fill_fixed_head!(out::Vector{UInt8}, pos::Int, response::Response, reason::String, digits::Int)::Nothing
     if response.status == 200 && isempty(response.reason)
-        pos = _put_string!(buf, 1, "HTTP/1.1 200 OK\r\n")
+        pos = _put_string!(out, pos, "HTTP/1.1 200 OK\r\n")
     else
-        pos = _put_string!(buf, 1, "HTTP/1.1 ")
-        pos = _put_decimal!(buf, pos, Int64(response.status), 3)
-        pos = _put_string!(buf, pos, " ")
-        pos = _put_string!(buf, pos, reason)
-        pos = _put_string!(buf, pos, "\r\n")
+        pos = _put_string!(out, pos, "HTTP/1.1 ")
+        pos = _put_decimal!(out, pos, Int64(response.status), 3)
+        pos = _put_string!(out, pos, " ")
+        pos = _put_string!(out, pos, reason)
+        pos = _put_string!(out, pos, "\r\n")
     end
     for (key, value) in response.headers.entries
-        pos = _put_string!(buf, pos, key)
-        pos = _put_string!(buf, pos, ": ")
-        pos = _put_string!(buf, pos, value)
-        pos = _put_string!(buf, pos, "\r\n")
+        pos = _put_string!(out, pos, key)
+        pos = _put_string!(out, pos, ": ")
+        pos = _put_string!(out, pos, value)
+        pos = _put_string!(out, pos, "\r\n")
     end
-    pos = _put_string!(buf, pos, "Content-Length: ")
-    pos = _put_decimal!(buf, pos, response.content_length, digits)
-    pos = _put_string!(buf, pos, "\r\n\r\n")
-    resize!(buf, pos - 1)
-    return buf
+    pos = _put_string!(out, pos, "Content-Length: ")
+    pos = _put_decimal!(out, pos, response.content_length, digits)
+    pos = _put_string!(out, pos, "\r\n\r\n")
+    return nothing
+end
+
+@inline function _has_fixed_head(response::Response)::Bool
+    return !response.close && response.content_length >= 0 &&
+        response.proto_major == 1 && response.proto_minor == 1 && _body_allowed_for_status(response.status) &&
+        isempty(response.trailers) && response.body isa Union{String,Vector{UInt8},EmptyBody}
+end
+
+@inline function _append_bytes!(out::Vector{UInt8}, bytes::Union{String,Vector{UInt8}})::Nothing
+    n = sizeof(bytes)
+    at = length(out)
+    resize!(out, at + n)
+    GC.@preserve out bytes unsafe_copyto!(pointer(out, at + 1), pointer(bytes), n)
+    return nothing
 end
 
 function _write_response_parts!(io::IO, head::Vector{UInt8}, response::Response, use_chunked::Bool, trailer_values::Headers, allows_body::Bool, buffer::Vector{UInt8}=head)::Nothing
@@ -993,7 +1015,11 @@ function _write_response_parts!(io::IO, head::Vector{UInt8}, response::Response,
             append!(buffer, head)
             head = buffer
         end
-        append!(head, body isa AbstractString ? codeunits(body) : body)
+        if body isa Union{String,Vector{UInt8}}
+            _append_bytes!(head, body)
+        else
+            append!(head, body isa AbstractString ? codeunits(body) : body)
+        end
         write(io, head) == length(head) || throw(ProtocolError("transport short write"))
         return nothing
     end
@@ -1007,13 +1033,25 @@ end
 # written, for a response that cannot be sent. For an HTTP/1.0 peer
 # (`peer_http10`), a body that would be chunked is instead ended by closing the
 # connection (RFC 9112 §6.1).
-function _response_head(response::Response, response_to_head::Bool, peer_http10::Bool=false)::Tuple{Vector{UInt8},Bool,Headers,Bool}
-    if !response_to_head && !peer_http10 && !response.close && response.content_length >= 0 &&
-       response.proto_major == 1 && response.proto_minor == 1 && _body_allowed_for_status(response.status) &&
-       isempty(response.trailers) && response.body isa Union{String,Vector{UInt8},EmptyBody}
-        head = _fixed_response_head(response)
-        # Only chunked writes consume trailers. No copy is needed here.
-        head === nothing || return head, false, response.trailers, true
+function _response_head(
+    response::Response,
+    response_to_head::Bool,
+    peer_http10::Bool=false,
+    buffer::Union{Nothing,Vector{UInt8}}=nothing,
+)::Tuple{Vector{UInt8},Bool,Headers,Bool}
+    if !response_to_head && !peer_http10 && _has_fixed_head(response)
+        n, reason, digits = _fixed_head_layout(response)
+        if n >= 0
+            coalesced_body = response.content_length <= _BUFFERED_BODY_COALESCE_BYTES ? Int(response.content_length) : 0
+            head = if buffer !== nothing && n + coalesced_body <= _RESPONSE_WRITE_BUFFER_BYTES
+                resize!(buffer, n)
+            else
+                Vector{UInt8}(undef, n)
+            end
+            _fill_fixed_head!(head, 1, response, reason, digits)
+            # Only chunked writes consume trailers. No copy is needed here.
+            return head, false, response.trailers, true
+        end
     end
     headers = copy(response.headers)
     response_close = response.close || _should_close_connection(headers, response.proto_major, response.proto_minor)
@@ -1134,6 +1172,193 @@ function _parse_status_line(line::AbstractString)::Tuple{UInt8,UInt8,Int,String}
     return major, minor, status, reason
 end
 
+# --------------------------------------------- ordinary requests in one pass
+#
+# `_scan_head` reads a request head that is complete in the connection buffer and
+# that needs no special treatment. For anything else, including every invalid
+# head, it returns `nothing` and consumes nothing, and the line-by-line parser
+# below decides. So it must accept only what that parser accepts, with the same
+# result.
+
+struct _ScannedHead
+    method::String
+    target::String
+    headers::Headers
+    host::String
+    content_length::Int64
+    close::Bool
+    next::Int       # index of the first byte after the head
+end
+
+@inline _scanned_request(head::_ScannedHead, body::B) where {B<:AbstractBody} = _request_nocopy(
+    head.method, head.target, head.headers, Headers(), body, head.host, head.content_length,
+    UInt8(1), UInt8(1), head.close, RequestContext())
+
+# The multiplier puts the common names in distinct slots using their length
+# and first and last letters. Collisions are harmless: _scanned_name checks
+# the whole name and falls back to canonical_header_key on a miss.
+@inline function _name_slot(n::Int, first::UInt8, last::UInt8)::Int
+    key = (n % UInt32) + (UInt32(first | 0x20) << 5) + (UInt32(last | 0x20) << 11)
+    return Int((key * 0x01002d53) >> 25) + 1
+end
+const _COMMON_NAME_TABLE = let table = fill("", 128)
+    for name in keys(_COMMON_CANONICAL_HEADER_KEYS)
+        all(b -> 0x41 <= b <= 0x5a || 0x61 <= b <= 0x7a || b == 0x2d, codeunits(name)) ||
+            error("_COMMON_NAME_TABLE entries must contain only ASCII letters and '-'")
+        table[_name_slot(ncodeunits(name), codeunit(name, 1), codeunit(name, ncodeunits(name)))] = name
+    end
+    table
+end
+
+# The canonical name for the `n` token bytes at `p`, without a new string when
+# it is a common one. Table names contain only ASCII letters and `-`, so among
+# token bytes setting bit 0x20 matches only case.
+@inline function _scanned_name(p::Ptr{UInt8}, n::Int)::String
+    name = @inbounds _COMMON_NAME_TABLE[_name_slot(n, unsafe_load(p), unsafe_load(p, n))]
+    if ncodeunits(name) == n
+        same = true
+        for i in 1:n
+            same &= (unsafe_load(p, i) | 0x20) == (codeunit(name, i) | 0x20)
+        end
+        same && return name
+    end
+    return canonical_header_key(unsafe_string(p, n))
+end
+
+const _EACH_BYTE = 0x0101010101010101
+
+# The first index from `i` whose byte is below `low` or is 0x7f, or `stop + 1`.
+@inline function _find_control(p::Ptr{UInt8}, i::Int, stop::Int, low::UInt8)::Int
+    while i + 7 <= stop
+        x = ltoh(unsafe_load(Ptr{UInt64}(p + i - 1)))
+        y = x ⊻ (0x7f * _EACH_BYTE)
+        found = (((x - low * _EACH_BYTE) & ~x) | ((y - _EACH_BYTE) & ~y)) & (0x80 * _EACH_BYTE)
+        # Only the lowest flag is exact, and it is the one that matters.
+        found == 0 || return i + trailing_zeros(found) >> 3
+        i += 8
+    end
+    while i <= stop
+        b = unsafe_load(p, i)
+        (b < low || b == 0x7f) && return i
+        i += 1
+    end
+    return i
+end
+
+@inline function _scan_method(p::Ptr{UInt8}, i::Int)::Tuple{String,Int}
+    w = ltoh(unsafe_load(Ptr{UInt32}(p + i - 1)))
+    w == 0x20544547 && return "GET", 4                                      # "GET "
+    w == 0x20545550 && return "PUT", 4                                      # "PUT "
+    v = ltoh(unsafe_load(Ptr{UInt32}(p + i + 3)))
+    w == 0x54534f50 && v & 0xff == 0x20 && return "POST", 5                 # "POST "
+    w == 0x44414548 && v & 0xff == 0x20 && return "HEAD", 5                 # "HEAD "
+    w == 0x43544150 && v & 0xffff == 0x2048 && return "PATCH", 6            # "PATCH "
+    w == 0x454c4544 && v & 0xffffff == 0x204554 && return "DELETE", 7       # "DELETE "
+    w == 0x4954504f && v == 0x20534e4f && return "OPTIONS", 8               # "OPTIONS "
+    return "", 0
+end
+
+const _MAX_SCANNED_HEADERS = 64
+
+function _scan_head(reader::_ConnReader, max_line_bytes::Int, max_header_bytes::Int)::Union{Nothing,_ScannedHead}
+    buf, start, stop = reader.buf, reader.next, reader.stop
+    # The shortest request with a Host header, "GET / HTTP/1.1\r\nHost:\r\n\r\n".
+    stop - start + 1 >= 25 || return nothing
+    # A conservative check on the whole head saves counting individual lines.
+    # The line parser decides when only the individual lines fit.
+    limit = min(max_line_bytes, max_header_bytes)
+    GC.@preserve buf begin
+        p = pointer(buf)
+        method, skip = _scan_method(p, start)
+        skip == 0 && return nothing
+        i = start + skip
+        unsafe_load(p, i) == 0x2f || return nothing
+        j = _find_control(p, i, stop, 0x21)
+        # " HTTP/1.1\r\n" and at least the blank line.
+        j + 12 <= stop && unsafe_load(p, j) == 0x20 || return nothing
+        ltoh(unsafe_load(Ptr{UInt64}(p + j))) == 0x312e312f50545448 || return nothing
+        ltoh(unsafe_load(Ptr{UInt16}(p + j + 8))) == 0x0a0d || return nothing
+        target = unsafe_string(p + i - 1, j - i)
+        i = j + 11
+        entries = Vector{Pair{String,String}}(undef, 8)
+        n = 0
+        host = ""
+        content_length = Int64(-1)
+        has_host = has_connection = has_cookie = false
+        last_name = ""
+        while true
+            i + 1 <= stop || return nothing
+            if unsafe_load(p, i) == 0x0d
+                unsafe_load(p, i + 1) == 0x0a || return nothing
+                i += 2
+                break
+            end
+            j = i
+            while j <= stop && _is_token_byte(unsafe_load(p, j))
+                j += 1
+            end
+            j > i && j <= stop && unsafe_load(p, j) == 0x3a || return nothing
+            name = _scanned_name(p + i - 1, j - i)
+            j += 1
+            while j <= stop && (unsafe_load(p, j) == 0x20 || unsafe_load(p, j) == 0x09)
+                j += 1
+            end
+            k = _find_control(p, j, stop, 0x20)
+            while k <= stop && unsafe_load(p, k) == 0x09
+                k = _find_control(p, k + 1, stop, 0x20)
+            end
+            k + 1 <= stop && unsafe_load(p, k) == 0x0d && unsafe_load(p, k + 1) == 0x0a || return nothing
+            next = k + 2
+            while k > j && (unsafe_load(p, k - 1) == 0x20 || unsafe_load(p, k - 1) == 0x09)
+                k -= 1
+            end
+            # Neighbors with the same name are joined. Both names are canonical.
+            name == last_name && return nothing
+            last_name = name
+            size = ncodeunits(name)
+            if size == 4 && name == "Host"
+                has_host && return nothing
+                has_host = true
+            elseif size == 14 && name == "Content-Length"
+                content_length == -1 || return nothing
+                1 <= k - j <= 18 || return nothing
+                content_length = Int64(0)
+                for q in j:(k - 1)
+                    digit = unsafe_load(p, q) - 0x30
+                    digit <= 0x09 || return nothing
+                    content_length = 10 * content_length + Int64(digit)
+                end
+            elseif size == 17 && name == "Transfer-Encoding"
+                return nothing
+            elseif size == 10 && name == "Connection"
+                has_connection = true
+            elseif size == 6 && name == "Cookie"
+                # Cookie lines are joined, neighbors or not.
+                has_cookie && return nothing
+                has_cookie = true
+            end
+            value = unsafe_string(p + j - 1, k - j)
+            if size == 4 && name == "Host"
+                _valid_host_header(value) || return nothing
+                host = value
+            end
+            n += 1
+            if n > length(entries)
+                n > _MAX_SCANNED_HEADERS && return nothing
+                resize!(entries, 2 * length(entries))
+            end
+            @inbounds entries[n] = name => value
+            i = next
+        end
+        i - start <= limit || return nothing
+        has_host || return nothing
+        resize!(entries, n)
+        headers = _adopt_headers(entries)
+        close = has_connection && _should_close_connection(headers, UInt8(1), UInt8(1))
+        return _ScannedHead(method, target, headers, host, max(content_length, Int64(0)), close, i)
+    end
+end
+
 """
     read_request(io; max_line_bytes=64*1024, max_header_bytes=1024*1024) -> Request
 
@@ -1143,6 +1368,14 @@ reads the rest of the request from `io`. `max_line_bytes` limits each line and
 [`ProtocolError`](@ref) for an invalid request.
 """
 function read_request(io::IO; max_line_bytes::Integer=_HTTP1_DEFAULT_MAX_LINE_BYTES, max_header_bytes::Integer=_HTTP1_DEFAULT_MAX_HEADER_BYTES)
+    if io isa _ConnReader
+        head = _scan_head(io, Int(max_line_bytes), Int(max_header_bytes))
+        if head !== nothing
+            io.next = head.next
+            return head.content_length == 0 ? _scanned_request(head, EmptyBody()) :
+                _scanned_request(head, FixedLengthBody(io, head.content_length))
+        end
+    end
     line = _readline_crlf(io, max_line_bytes)
     method, target, proto_major, proto_minor = _parse_request_line(line)
     headers = _read_headers(io, max_line_bytes, max_header_bytes)

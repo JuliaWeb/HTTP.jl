@@ -948,7 +948,7 @@ function _read_all_server_request_body(body::AbstractBody, max_body_bytes::Integ
     # starts at 64 KiB at most and doubles as it fills, never past a declared
     # Content-Length.
     out = Vector{UInt8}(undef, content_length > 0 ? Int(min(content_length, 64 * 1024)) : 0)
-    buf = Vector{UInt8}(undef, 16 * 1024)
+    buf = Vector{UInt8}(undef, content_length > 0 ? Int(min(content_length, 16 * 1024)) : 16 * 1024)
     received = 0
     while true
         n = body_read!(body, buf)
@@ -1431,7 +1431,7 @@ function _serve_h1_conn!(server::Server, tracked::_ServerConn, reader_source, he
                 # already sent (#1333) or one with an invalid header, gets 500.
                 peer_http10 = handler_request.proto_minor == UInt8(0)
                 head, use_chunked, trailer_values, allows_body = try
-                    _response_head(response_obj, _is_head_request(handler_request), peer_http10)
+                    _response_head(response_obj, _is_head_request(handler_request), peer_http10, write_buffer)
                 catch err
                     _log_handler_error(err, catch_backtrace(), request, tracked.conn)
                     _close_response_body!(response_obj)

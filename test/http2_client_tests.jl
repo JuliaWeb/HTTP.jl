@@ -390,7 +390,7 @@ end
             @test (err::HT.H2StreamResetError).error_code == UInt32(0x8)
             @test HT.body_closed(response.body)
             @test HT._stream_state(h2_conn, (response.body::HT.H2Body).stream_id) === nothing
-            @test isempty(HT.get_request_context(request).cancel_callbacks)
+            @test isempty(HT._cancel_callbacks!(HT.get_request_context(request)).list)
             @test HT._h2_conn_reusable(h2_conn)
         finally
             isready(allow_reset) || put!(allow_reset, nothing)
@@ -446,7 +446,7 @@ end
         @test String(_read_all_h2_body(response.body)) == "complete"
         @test HT.body_closed(response.body)
         @test HT._stream_state(h2_conn, (response.body::HT.H2Body).stream_id) === nothing
-        @test isempty(HT.get_request_context(request).cancel_callbacks)
+        @test isempty(HT._cancel_callbacks!(HT.get_request_context(request)).list)
         @test HT._h2_conn_reusable(h2_conn)
     finally
         put!(finish, nothing)
@@ -500,7 +500,7 @@ end
         HT.body_close!(incomplete_response.body)
         @test HT.body_closed(complete_response.body)
         @test HT._stream_state(h2_conn, (complete_response.body::HT.H2Body).stream_id) === nothing
-        @test isempty(HT.get_request_context(complete_request).cancel_callbacks)
+        @test isempty(HT._cancel_callbacks!(HT.get_request_context(complete_request)).list)
         @test !HT._h2_conn_reusable(h2_conn)
     finally
         isready(allow_close) || put!(allow_close, nothing)
@@ -1882,7 +1882,7 @@ end
         @test result[1] == :err
         @test result[2] isa HT.CanceledError
         @test (result[2]::HT.CanceledError).message == "user canceled h2"
-        @test isempty(ctx.cancel_callbacks)
+        @test isempty(HT._cancel_callbacks!(ctx).list)
         @test take!(reset_codes) == UInt32(0x8)
         _wait_task_h2!(server_task)
     finally

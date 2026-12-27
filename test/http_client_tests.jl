@@ -3512,7 +3512,7 @@ end
         @test result[1] == :err
         @test result[2] isa HT.CanceledError
         @test (result[2]::HT.CanceledError).message == "user pressed Ctrl-C"
-        @test isempty(ctx.cancel_callbacks)
+        @test isempty(HT._cancel_callbacks!(ctx).list)
     finally
         isready(release_handler) || HTTP.@try_ignore put!(release_handler, nothing)
         HT.forceclose(slow_server)
