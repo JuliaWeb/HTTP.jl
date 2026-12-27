@@ -240,6 +240,11 @@ end
     @test collect(HT.mkheaders(["X-Dup" => "a", "X-Dup" => "b", "X-Dup" => "c"])) ==
           ["X-Dup" => "a,b,c"]
     @test collect(HT.mkheaders(Dict("X-Dup" => ["a", "b"]))) == ["X-Dup" => "a,b"]
+    plain_pairs = ["X-A" => "1", "X-B" => "2"]
+    adopted = HT.mkheaders(plain_pairs)
+    @test collect(adopted) == ["X-A" => "1", "X-B" => "2"]
+    push!(plain_pairs, "X-C" => "3")
+    @test collect(adopted) == ["X-A" => "1", "X-B" => "2"]
 
     # Non-adjacent duplicates are NOT merged: appendheader only ever merges
     # into the immediately preceding entry.
@@ -302,6 +307,9 @@ end
 
 @testset "HTTP core request context" begin
     ctx = HT.RequestContext()
+    @test (@atomic :acquire ctx.cancel_callbacks) === nothing
+    HT._remove_cancel_callback!(ctx, () -> nothing)
+    @test (@atomic :acquire ctx.cancel_callbacks) === nothing
     @test !HT.canceled(ctx)
     @test !HT.expired(ctx)
     @test !haskey(ctx, :route)

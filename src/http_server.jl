@@ -1504,7 +1504,7 @@ function _serve_h1_conn!(
                 # already sent (#1333) or one with an invalid header, gets 500.
                 peer_http10 = handler_request.proto_minor == UInt8(0)
                 head, use_chunked, trailer_values, allows_body = try
-                    _response_head(response_obj, _is_head_request(handler_request), peer_http10)
+                    _response_head(response_obj, _is_head_request(handler_request), peer_http10, write_buffer)
                 catch err
                     _log_handler_error(err, catch_backtrace(), request, tracked.conn)
                     _close_response_body!(response_obj)
