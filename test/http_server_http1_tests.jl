@@ -1839,6 +1839,25 @@ end
     data = rand(UInt8, n)
     buffer_body(io, declared) = HT._buffer_server_request(
         HT.Request("POST", "/"; body = HT.FixedLengthBody(io, declared), content_length = declared), 64n)
+    io = IOBuffer(data)
+    @test buffer_body(io, 0).body isa HT.EmptyBody
+    @test position(io) == 0
+    small = data[1:16*1024]
+    @test buffer_body(IOBuffer(small), length(small)).body.data == small
+    # Allow room for the request and one 16 KiB body, but not a second copy.
+    @test minimum(@allocated(buffer_body(IOBuffer(small), length(small))) for _ in 1:3) < 24 * 1024
+    @test_throws HT.ParseError buffer_body(IOBuffer(small), length(small) + 1)
+    body = HT.FixedLengthBody(IOBuffer(small), 64)
+    @test_throws HT.ProtocolError HT._read_all_server_request_body(body, 63, Int64(64))
+    # A partially consumed body returns only the remaining bytes.
+    body = HT.FixedLengthBody(IOBuffer(small), 64)
+    @test HT.body_read!(body, Vector{UInt8}(undef, 1)) == 1
+    @test HT._read_all_server_request_body(body, 64, Int64(64)) == small[2:64]
+    for len in (64 * 1024, 64 * 1024 + 1)
+        io = IOBuffer(data)
+        @test buffer_body(io, len).body.data == data[1:len]
+        @test position(io) == len
+    end
     @test buffer_body(IOBuffer(data), n).body.data == data
     # Doubling up to the declared length costs under twice the body.
     @test minimum(@allocated(buffer_body(IOBuffer(data), n)) for _ in 1:3) < 5n ÷ 2

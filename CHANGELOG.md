@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and HTTP/2 connections to the regular server. ([#1604])
 
 ### Changed
+- For HTTP/1 requests with a fixed body length of up to 64 KiB, `serve!` reads
+  the body into its final buffer, saving a copy and up to 16 KiB of temporary
+  storage per request. ([#1596])
 - Servers use less CPU and memory per HTTP/1 request. A complete, ordinary
   request head is read in one pass, small responses are built in one buffer, and
   a request makes its cancellation storage only when something uses it.
@@ -1999,3 +2002,4 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1592]: https://github.com/JuliaWeb/HTTP.jl/issues/1592
 [#1603]: https://github.com/JuliaWeb/HTTP.jl/issues/1603
 [#1604]: https://github.com/JuliaWeb/HTTP.jl/issues/1604
+[#1596]: https://github.com/JuliaWeb/HTTP.jl/issues/1596
