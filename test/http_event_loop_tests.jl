@@ -176,8 +176,15 @@ end
             withserver(handler; idle_timeout_ns=1) do s
                 @test exchange(s, GET * "\r\n") == OK
             end
-            withserver(handler; write_timeout_ns=1) do s
-                @test isempty(exchange(s, GET * FINAL))
+            withserver(req -> HTTP.Response(200, repeat("x", 8 * 1024 * 1024)); write_timeout_ns=1) do s
+                c = connect(s)
+                try
+                    TCP.set_read_buffer!(c, 4096)
+                    write(c, GET * FINAL)
+                    @test sizeof(read(c)) < 8 * 1024 * 1024
+                finally
+                    close(c)
+                end
             end
         end
 
@@ -260,6 +267,29 @@ end
                 finally
                     close(client)
                     close(listener)
+                end
+                # An expired write deadline aborts the remaining write and closes.
+                listener2 = TCP.listen(TCP.loopback_addr(0))
+                client2 = TCP.connect(TCP.addr(listener2))
+                try
+                    fd2 = Reseau.IOPoll.accept!(listener2.fd.pfd, listener2.fd.family, listener2.fd.sotype)[1]
+                    ctrl2 = HTTP._LoopControl(Cint[], 0, 0, Base.Event(true))
+                    loop2 = HTTP._EventLoop.Loop(s, ctrl2, listener2)
+                    try
+                        HTTP._EventLoop.watch(loop2.epoll, fd2, true)
+                        conn_state2 = HTTP._EventLoop.Connection(fd2)
+                        loop2.connections[fd2] = conn_state2
+                        reply = Vector{UInt8}(codeunits(OK))
+                        n = GC.@preserve reply Reseau.SocketOps.send_to!(fd2, pointer(reply), UInt(10), HTTP._EventLoop.MSG_NOSIGNAL)
+                        @test n == 10
+                        HTTP._EventLoop.finish_write!(loop2, conn_state2, reply, Int(n), Int64(1), false)
+                        @test String(read(client2)) == OK[1:10]
+                    finally
+                        HTTP._EventLoop.close_loop!(loop2)
+                    end
+                finally
+                    close(client2)
+                    close(listener2)
                 end
             end
         end

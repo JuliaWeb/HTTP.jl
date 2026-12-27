@@ -241,7 +241,6 @@ end
 function send!(loop, c, bytes, closing)
     server = loop.server
     deadline = HTTP._server_write_deadline_ns(server)
-    deadline != 0 && Int64(time_ns()) >= deadline && return drop!(loop, c)
     n = GC.@preserve bytes SocketOps.send_to!(c.fd, pointer(bytes), UInt(length(bytes)), MSG_NOSIGNAL)
     if n < 0
         Base.Libc.errno() == Base.Libc.EAGAIN || return drop!(loop, c)
@@ -278,10 +277,6 @@ function serve!(loop, me, c)::Bool
     if !c.first
         header_limit = server.read_header_timeout_ns > 0 ? server.read_header_timeout_ns : server.read_timeout_ns
         deadline!(loop, c, header_limit)
-        if c.deadline != NEVER && Int64(time_ns()) >= c.deadline
-            promote!(loop, c, error_task(server, c))
-            return true
-        end
     end
     request = HTTP._scan_request(input, n, server.max_header_bytes, server.max_body_bytes)
     # A fully buffered body must still pass the configured body deadline.
