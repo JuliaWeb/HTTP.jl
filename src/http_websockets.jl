@@ -24,6 +24,10 @@ import ..EmptyBody
 import ..ParseError
 import ..ProtocolError
 import ..TooManyRedirectsError
+import .._log_handler_error
+import .._conn_tryread!
+import .._WebSocketCall
+import .._WS_TURN
 import ..Client
 import ..CookieJar
 import ..COOKIEJAR
@@ -186,6 +190,8 @@ mutable struct WebSocket{S,C}
     fragment_compressed::Bool
     closebody::Union{Nothing,CloseFrameBody}
     read_idle_timeout_ns::Int64
+    # Messages go to a callback (`onmessage`), so no task waits in `receive`.
+    callbacks::Bool
     # Bytes of received messages queued in `readchannel` and not yet taken by
     # `receive`; see `_enqueue_message!`.
     @atomic queued_bytes::Int
@@ -228,6 +234,7 @@ function WebSocket(
         false,
         nothing,
         Int64(read_idle_timeout_ns),
+        false,
         0,
     )
     return ws
@@ -537,6 +544,22 @@ _ws_read_deadline_ns(timeout_ns::Int64)::Int64 = _phase_deadline_ns(timeout_ns, 
 _ws_protocol_error_is_too_large(err::WebSocketProtocolError)::Bool =
     occursin("exceeds configured maximum", err.message)
 
+function _read_error_close_body(err)::CloseFrameBody
+    # A read idle timeout surfaces as IOPoll.DeadlineExceededError over TCP, or
+    # wrapped in a TLS.TLSError (`.cause`) over TLS.
+    if err isa IOPoll.DeadlineExceededError || (err isa TLS.TLSError && (err::TLS.TLSError).cause isa IOPoll.DeadlineExceededError)
+        return CloseFrameBody(1006, "websocket read idle timeout")
+    elseif err isa WebSocketInvalidPayloadError
+        return CloseFrameBody(1007, "invalid websocket payload")
+    elseif err isa WebSocketProtocolError
+        too_large = _ws_protocol_error_is_too_large(err::WebSocketProtocolError)
+        return too_large ? CloseFrameBody(1009, "message too large") : CloseFrameBody(1002, "websocket protocol error")
+    elseif err isa _WebSocketQueueFullError
+        return CloseFrameBody(1008, "too many unread messages")
+    end
+    return CloseFrameBody(1006, "")
+end
+
 function _ws_read_loop!(ws::WebSocket, buffer_bytes::Int=DEFAULT_READ_BUFFER_BYTES)::Nothing
     buffer_bytes > 0 || throw(ArgumentError("buffer_bytes must be > 0"))
     buf = Vector{UInt8}(undef, buffer_bytes)
@@ -565,23 +588,7 @@ function _ws_read_loop!(ws::WebSocket, buffer_bytes::Int=DEFAULT_READ_BUFFER_BYT
             _queue_close!(ws, CloseFrameBody(1006, ""))
         end
     catch err
-        # A read idle timeout surfaces as IOPoll.DeadlineExceededError over TCP, or
-        # wrapped in a TLS.TLSError (`.cause`) over TLS.
-        read_timed_out = err isa IOPoll.DeadlineExceededError ||
-            (err isa TLS.TLSError && (err::TLS.TLSError).cause isa IOPoll.DeadlineExceededError)
-        close_body = if read_timed_out
-            CloseFrameBody(1006, "websocket read idle timeout")
-        elseif err isa WebSocketInvalidPayloadError
-            CloseFrameBody(1007, "invalid websocket payload")
-        elseif err isa WebSocketProtocolError && _ws_protocol_error_is_too_large(err::WebSocketProtocolError)
-            CloseFrameBody(1009, "message too large")
-        elseif err isa WebSocketProtocolError
-            CloseFrameBody(1002, "websocket protocol error")
-        elseif err isa _WebSocketQueueFullError
-            CloseFrameBody(1008, "too many unread messages")
-        else
-            CloseFrameBody(1006, "")
-        end
+        close_body = _read_error_close_body(err)
         if !ws.readclosed
             _queue_close!(ws, close_body)
         end
@@ -831,6 +838,12 @@ function close(ws::WebSocket, body::Union{Nothing,CloseFrameBody}=nothing)
         end
     end
     if !ws.readclosed
+        # The server event loop reads the peer's answer and closes the
+        # connection; waiting here inside `onmessage` would stall that turn.
+        if ws.callbacks && !abnormal
+            _ws_arm_read_deadline!(ws.stream, Int64(time_ns()) + _WS_CLOSE_WAIT_NS)
+            return nothing
+        end
         # Give the peer time to answer the close frame, if one was sent.
         abnormal || _wait_read_closed!(ws, Int64(time_ns()) + _WS_CLOSE_WAIT_NS)
         ws.readclosed = true
@@ -1680,9 +1693,136 @@ end
 `upgrade` returns when `f` does, and the connection is then closed. The
 keywords work as for [`listen!`](@ref). A stream on an HTTP/2 connection
 throws `WebSocketError`.
+
+    upgrade(stream::HTTP.Stream; onmessage, onclose=ws -> nothing, kwargs...) -> WebSocket
+
+Answer the handshake and return the `WebSocket` immediately. After the stream
+handler returns, the server calls `onmessage(ws, message)` for each message,
+one at a time and in order, and `onclose(ws)` once when the connection ends.
+No task belongs to the connection while it is idle, so this form suits many
+connections that are mostly quiet:
+
+```julia
+clients = Set{Any}()
+clients_lock = ReentrantLock()
+HTTP.listen!("127.0.0.1", 8080) do stream
+    ws = HTTP.WebSockets.upgrade(stream;
+        onmessage = (ws, msg) -> HTTP.WebSockets.send(ws, msg),
+        onclose = ws -> @lock(clients_lock, delete!(clients, ws)),
+    )
+    @lock clients_lock push!(clients, ws)
+end
+```
+
+Any task may [`send`](@ref) on the returned `WebSocket`. `close(ws)` does not
+wait for the peer's answer in callback mode.
 """
-function upgrade(
-    f::Function,
+function upgrade(f::Function, stream::Stream; kwargs...)
+    ws = _accept_websocket!(stream; kwargs...)
+    _start_read_task!(ws)
+    try
+        f(ws)
+    catch err
+        if !isclosed(ws)
+            if err isa WebSocketError
+                close(ws, (err::WebSocketError).message)
+            else
+                close(ws, CloseFrameBody(1011, "unexpected server websocket error"))
+            end
+        end
+        isok(err) || rethrow(err)
+    finally
+        if !isclosed(ws)
+            body = ws.closebody === nothing ? CloseFrameBody(1000, "") : ws.closebody::CloseFrameBody
+            @try_ignore begin
+                close(ws, body)
+            end
+        end
+    end
+    return nothing
+end
+
+function upgrade(stream::Stream; onmessage::F, onclose::G=Returns(nothing), kwargs...) where {F,G}
+    ws = _accept_websocket!(stream; kwargs...)
+    ws.callbacks = true
+    callbacks = _MessageCallbacks(ws, onmessage, onclose)
+    stream.tracked.websocket = _WebSocketCall(callbacks, _websocket_call(typeof(callbacks)))
+    return ws
+end
+
+struct _MessageCallbacks{W<:WebSocket,F,G}
+    ws::W
+    onmessage::F
+    onclose::G
+end
+
+struct _RunCallbacks{C} <: Function end
+
+function (::_RunCallbacks{C})(w::_WebSocketCall) where {C}
+    c = w.callbacks::C
+    try
+        w.open = w.step == _WS_TURN ? _loop_turn!(c, w.closing, w.buf) : _deliver_messages!(c)
+    catch err
+        w.err = err
+    end
+    return nothing
+end
+
+@generated _websocket_call(::Type{C}) where {C} = :(@cfunction($(_RunCallbacks{C}()), Cvoid, (Ref{_WebSocketCall},)))
+
+function _loop_turn!(c::_MessageCallbacks, closing::Bool, buf::Vector{UInt8})::Bool
+    ws = c.ws
+    # The peer answers with a close frame of its own, which ends the connection.
+    closing && !ws.writeclosed && close(ws, CloseFrameBody(1001, "server is closing"))
+    n = try
+        _conn_tryread!(ws.stream, buf)
+    catch err
+        return _receive_failed!(c, err)
+    end
+    return n === nothing || _receive_bytes!(c, buf, n)
+end
+
+function _receive_bytes!(c::_MessageCallbacks, buf::Vector{UInt8}, n::Int)::Bool
+    ws = c.ws
+    try
+        n == 0 ? _queue_close!(ws, CloseFrameBody(1006, "")) : _process_incoming_data!(ws, buf, n)
+    catch err
+        return _receive_failed!(c, err)
+    end
+    return _deliver_messages!(c)
+end
+
+function _receive_failed!(c::_MessageCallbacks, err)::Bool
+    body = _read_error_close_body(err)
+    c.ws.readclosed || _queue_close!(c.ws, body)
+    return _deliver_messages!(c)
+end
+
+function _deliver_messages!(c::_MessageCallbacks)::Bool
+    ws = c.ws
+    try
+        while isready(ws.readchannel)
+            c.onmessage(ws, _take_message!(ws))
+        end
+    catch err
+        if !(err isa WebSocketError)
+            _log_handler_error(err, catch_backtrace(), ws.handshake_request, ws.stream)
+            close(ws, CloseFrameBody(1011, "unexpected server websocket error"))
+        end
+    end
+    ws.readclosed || return true
+    body = ws.closebody
+    close(ws, body === nothing ? CloseFrameBody(1000, "") : body::CloseFrameBody)
+    try
+        c.onclose(ws)
+    catch err
+        _log_handler_error(err, catch_backtrace(), ws.handshake_request, ws.stream)
+    end
+    return false
+end
+
+# Answers the handshake and takes the connection away from the HTTP/1 code.
+function _accept_websocket!(
     stream::Stream;
     subprotocols::AbstractVector{<:AbstractString}=String[],
     check_origin::Union{Nothing,Function}=nothing,
@@ -1753,27 +1893,7 @@ function upgrade(
     if !isempty(buffered)
         _process_incoming_data!(ws, buffered)
     end
-    _start_read_task!(ws)
-    try
-        f(ws)
-    catch err
-        if !isclosed(ws)
-            if err isa WebSocketError
-                close(ws, (err::WebSocketError).message)
-            else
-                close(ws, CloseFrameBody(1011, "unexpected server websocket error"))
-            end
-        end
-        isok(err) || rethrow(err)
-    finally
-        if !isclosed(ws)
-            body = ws.closebody === nothing ? CloseFrameBody(1000, "") : ws.closebody::CloseFrameBody
-            @try_ignore begin
-                close(ws, body)
-            end
-        end
-    end
-    return nothing
+    return ws
 end
 
 function _serve_ws_session!(server::Server, conn, request::Request, response::Response)::Nothing

@@ -1135,7 +1135,7 @@ function _send_window_updates!(conn::H2Connection, stream_id::UInt32, nbytes::In
             unlock(conn.write_lock)
         end
     catch err
-        if err isa EOFError || err isa IOPoll.NetClosingError || err isa SystemError
+        if err isa EOFError || err isa IOPoll.NetClosingError || err isa SystemError || err isa TLS.TLSError
             return nothing
         end
         rethrow(err)

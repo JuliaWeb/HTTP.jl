@@ -1462,9 +1462,8 @@ end
             conns = HT._server_conns(server)
         end
         pd = only(conns).conn.fd.pfd.pd
-        waiter = IOP._poll_registration(pd).read_waiter
-        # Nothing has been sent, so this is the h2c probe waiting for a byte.
-        while !((@atomic :acquire waiter.state) isa Task)
+        # Nothing has been sent; wait for the server to arm the header deadline.
+        while (@atomic :acquire pd.rd_ns) == 0
             yield()
         end
         @test (@atomic :acquire pd.rd_ns) != 0
@@ -1509,16 +1508,16 @@ end
             tracked = take!(captured)
             tcp = tls ? tracked.conn.tcp : tracked.conn
             pd = tcp.fd.pfd.pd
-            waiter = IOP._poll_registration(pd).read_waiter
             @test (@atomic :acquire pd.rd_ns) == 0
             write(sock, "ok")
             reader = HT._ConnReader(sock)
             response = HT._read_response(reader)
             @test response.status == 200
             @test String(_read_all_server_bytes(response.body)) == "ok"
-            # Observe a parked real socket read, not elapsed time. A regressed
-            # header deadline closes the connection instead of parking idle.
-            while !((@atomic :acquire waiter.state) isa Task) &&
+            # Wait for the connection to settle into IDLE (with its idle deadline
+            # armed) rather than sleeping. A regressed header deadline closes the
+            # connection instead of entering IDLE.
+            while (@atomic :acquire tracked.state) != HT._ConnState.IDLE &&
                   (@atomic :acquire tracked.state) != HT._ConnState.CLOSED
                 yield()
             end
@@ -2490,8 +2489,8 @@ end
             ccall(:setrlimit, Cint, (Cint, Ref{_FDLimit}), resource, saved)
         end
         try
-            @test message == "server accept error; retrying"
-            if message == "server accept error; retrying"
+            @test message == "accept failed; trying again"
+            if message == "accept failed; trying again"
                 @test HT.request("GET", "http://127.0.0.1:$(port_num)/"; retry = false).status == 200
             end
         finally

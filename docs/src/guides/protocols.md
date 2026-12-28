@@ -41,7 +41,17 @@ connection. `receive` returns a `String` for a text message and a
 block's value and closes the connection when the block ends.
 
 To serve WebSockets and ordinary HTTP routes from one server, upgrade requests
-by hand inside an `HTTP.listen!` handler; see `HTTP.WebSockets.upgrade`.
+by hand inside an `HTTP.listen!` handler; see `HTTP.WebSockets.upgrade`. For
+many connections that are mostly quiet, pass `onmessage` and `onclose` keywords
+instead of a `do` block so idle WebSockets hold no task:
+
+```julia
+HTTP.listen!("127.0.0.1", 8080) do stream
+    HTTP.WebSockets.upgrade(stream;
+        onmessage = (ws, msg) -> HTTP.WebSockets.send(ws, msg),
+    )
+end
+```
 
 `HTTP.WebSockets.open` also accepts an `IO` that is already connected, such as a
 `TCPSocket` or a TLS stream, instead of a URL. Pass the request `target` and
