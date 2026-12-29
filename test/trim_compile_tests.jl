@@ -104,14 +104,11 @@ function _trim_use_bundle()::Bool
     return get(ENV, "HTTP_TRIM_BUNDLE", "0") == "1"
 end
 
-function _trim_task_backed_workload(script_path::String)::Bool
+# Reseau retains the server task bodies for serve! and listen! in trimmed
+# images. Only workloads that create their own tasks need the opt-in below.
+function _trim_creates_tasks(script_path::String)::Bool
     source = join((line for line in eachsplit(read(script_path, String), '\n') if !startswith(strip(line), "#")), '\n')
-    return occursin("Task(", source) ||
-        occursin("Threads.@spawn", source) ||
-        occursin("HT.serve!(", source) ||
-        occursin("HTTP.serve!(", source) ||
-        occursin("HT.listen!(", source) ||
-        occursin("HTTP.listen!(", source)
+    return occursin("Task(", source) || occursin("Threads.@spawn", source)
 end
 
 function _trim_run_task_backed_executables()::Bool
@@ -153,11 +150,11 @@ function _run_trim_case(project_path::String, script_file::String, output_name::
                 @test_skip VERSION >= v"1.13.0"
                 return nothing
             end
-            if _trim_task_backed_workload(script_path) && !_trim_run_task_backed_executables()
-                println("[trim] run SKIP $(script_file): task-backed trimmed executables currently hang in the Julia runtime; compile verifier stayed strict")
+            if _trim_creates_tasks(script_path) && !_trim_run_task_backed_executables()
+                println("[trim] run SKIP $(script_file): running workloads with explicit tasks requires HTTP_TRIM_RUN_TASK_EXECUTABLES=1")
                 return nothing
             end
-            run_cmd = Sys.iswindows() ? `$(abspath(run_path))` : `$(abspath(run_path))`
+            run_cmd = `$(abspath(run_path))`
             run_exit, run_output = run_executable(run_cmd)
             if run_exit != 0
                 _maybe_print_output("---- trim executable output ($(script_file)) ----", run_output)

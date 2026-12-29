@@ -41,9 +41,9 @@ connection. `receive` returns a `String` for a text message and a
 block's value and closes the connection when the block ends.
 
 To serve WebSockets and ordinary HTTP routes from one server, upgrade requests
-by hand inside an `HTTP.listen!` handler; see `HTTP.WebSockets.upgrade`. For
-many connections that are mostly quiet, pass `onmessage` and `onclose` keywords
-instead of a `do` block so idle WebSockets hold no task:
+by hand inside an `HTTP.listen!` handler with `HTTP.WebSockets.upgrade`.
+The `onmessage` and `onclose` callbacks let idle WebSockets share the server's
+event loops on Linux, macOS and FreeBSD. Windows uses one task per connection.
 
 ```julia
 HTTP.listen!("127.0.0.1", 8080) do stream

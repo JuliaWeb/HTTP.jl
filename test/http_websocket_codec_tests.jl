@@ -283,6 +283,11 @@ end
     @test length(key) == 24
     @test length(Base64.base64decode(key)) == 16
     @test key != HT.WebSockets.ws_random_handshake_key()
+    @test HT.WebSockets._ws_valid_handshake_key(" \t$key\t")
+    @test HT.WebSockets._ws_valid_handshake_key("+/" * "A"^20 * "==")
+    @test !HT.WebSockets._ws_valid_handshake_key("A"^22)
+    @test !HT.WebSockets._ws_valid_handshake_key("A"^23 * "=")
+    @test !HT.WebSockets._ws_valid_handshake_key("A"^21 * "%==")
 
     @test HT.WebSockets.ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 

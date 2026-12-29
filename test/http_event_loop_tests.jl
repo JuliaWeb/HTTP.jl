@@ -24,6 +24,17 @@ end
 listener(tls) = tls ? TLS.listen("tcp", "127.0.0.1:0", TLS_CONFIG) : TCP.listen(TCP.loopback_addr(0))
 url(server, path="/") = "http$(is_tls(server) ? "s" : "")://127.0.0.1:$(HTTP.port(server))$path"
 
+function wait_for_active_connection(server)
+    while isempty(HTTP._server_conns(server))
+        yield()
+    end
+    tracked = only(HTTP._server_conns(server))
+    while HTTP._conn_state(tracked) == HTTP._ConnState.NEW
+        yield()
+    end
+    @test HTTP._conn_state(tracked) == HTTP._ConnState.ACTIVE
+end
+
 function exchange(server, bytes)
     c = connect(server)
     try
@@ -145,7 +156,7 @@ end
                 c = connect(s)
                 try
                     write(c, "POST / HT")
-                    sleep(0.01)
+                    yield()
                     write(c, "TP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
                     interim = "HTTP/1.1 100 Continue\r\n\r\n"
                     @test String(read(c, sizeof(interim))) == interim
@@ -169,7 +180,7 @@ end
                 for at in (1, 4, 20, sizeof(GET) - 1, sizeof(whole) - 3, sizeof(whole) - 2, sizeof(whole) - 1)
                     c = connect(s)
                     write(c, whole[1:at])
-                    sleep(0.002)
+                    yield()
                     write(c, whole[at+1:end])
                     @test String(read(c)) == OK
                     close(c)
@@ -208,10 +219,12 @@ end
                     for path in ("throw", "invalid", "bad")
                         @test startswith(exchange(s, "GET /$path HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 500")
                     end
-                    @test exchange(s, "GET /local HTTP/1.1\r\nHost: x\r\n" * FINAL) == OK
+                    local_get = "GET /local HTTP/1.1\r\nHost: x\r\n"
+                    @test exchange(s, local_get * FINAL) == OK
+                    @test exchange(s, local_get * "\r\n" * local_get * FINAL) == OK^2
                 end
             end
-            @test count(r -> r.group == :access, logger.logs) == 16
+            @test count(r -> r.group == :access, logger.logs) == 18
             @test any(r -> r.message == "server handler error" && r.kwargs[:target] == "/throw", logger.logs)
         end
 
@@ -224,11 +237,19 @@ end
             withserver(handler; tls, read_header_timeout=0.3) do s
                 @test startswith(exchange(s, ""), "HTTP/1.1 408")
                 @test startswith(exchange(s, "GET / HT"), "HTTP/1.1 408")
+                # Seeing EOF can precede removal of the closed connection.
+                while !isempty(HTTP._server_conns(s))
+                    yield()
+                end
                 # It does not cover the time between requests, but does the next head.
                 c = connect(s)
                 write(c, GET * "\r\n")
                 @test String(read(c, sizeof(OK))) == OK
-                sleep(0.5)
+                while HTTP._conn_state(only(HTTP._server_conns(s))) != HTTP._ConnState.IDLE
+                    yield()
+                end
+                idle = only(HTTP._server_conns(s)).conn
+                @test (@atomic Reseau.EventLoops._pfd(idle).pd.rd_ns) == 0
                 write(c, "GET / HT")
                 @test startswith(String(read(c)), "HTTP/1.1 408")
                 close(c)
@@ -236,7 +257,7 @@ end
             if tls
                 withserver(handler; tls, read_header_timeout=0.2) do s
                     c = TCP.connect(TCP.loopback_addr(HTTP.port(s)))
-                    @test timedwait(() -> eof(c), 5.0) === :ok
+                    @test eof(c)
                     close(c)
                 end
             end
@@ -260,8 +281,12 @@ end
 
         @testset "HTTP/2, tls=$tls" begin
             gate = Base.Event()
+            entered = Channel{Nothing}(5)
             function h2_handler(req)
-                req.target == "/wait" && wait(gate)
+                if req.target == "/wait"
+                    put!(entered, nothing)
+                    wait(gate)
+                end
                 req.target == "/throw" && error("handler failure")
                 return HTTP.Response(200, req.target * String(req.body))
             end
@@ -275,14 +300,18 @@ end
                     # A stream whose handler waits holds up no other one.
                     waiting = [Threads.@spawn(String(get("/wait").body)) for _ in 1:5]
                     @test all(String(get("/$i").body) == "/$i" for i in 1:50)
+                    foreach(_ -> take!(entered), waiting)
                     @test !any(istaskdone, waiting)
                     # Closing waits for them.
                     closing = Threads.@spawn close(s)
-                    sleep(0.05)
+                    while isopen(s)
+                        yield()
+                    end
                     @test !istaskdone(closing)
                     notify(gate)
                     @test all(t -> fetch(t) == "/wait", waiting)
-                    @test timedwait(() -> istaskdone(closing), 10.0) === :ok
+                    wait(closing)
+                    @test isempty(HTTP._server_conns(s))
                 end
             end
         end
@@ -318,7 +347,7 @@ end
             function onmessage(ws, msg)
                 msg == "fail" && error("callback failure")
                 msg == "bye" && return close(ws)
-                msg == "wait" && sleep(0.1)
+                msg == "wait" && yield()
                 WS.send(ws, msg isa String ? "echo " * msg : msg)
             end
             s = HTTP.listen!(listener(tls)) do stream
@@ -358,7 +387,8 @@ end
                 end) for _ in 1:5]
                 foreach(_ -> take!(sockets), 1:5)
                 closing = Threads.@spawn close(s)
-                @test timedwait(() -> istaskdone(closing), 10.0) === :ok
+                wait(closing)
+                @test isempty(HTTP._server_conns(s))
                 @test [take!(statuses) for _ in 1:5] == fill(1001, 5)
                 foreach(wait, clients)
                 @test length([take!(closed) for _ in 1:5]) == 5
@@ -502,7 +532,7 @@ end
             c = connect(s)
             try
                 write(c, "GET / HT")
-                sleep(0.01)
+                wait_for_active_connection(s)
                 close(s)
                 @test isempty(read(c))
             finally
@@ -577,6 +607,148 @@ end
             end
         end
     end
+
+    @testset "closing the supplied listener drains idle connections" begin
+        l = listener(false)
+        s = HTTP.serve!(handler, l)
+        client = connect(s)
+        try
+            write(client, GET * "\r\n")
+            @test String(read(client, sizeof(OK))) == OK
+            close(l)
+            wait(s)
+            @test eof(client)
+            @test isempty(HTTP._server_conns(s))
+        finally
+            close(client)
+            HTTP.forceclose(s)
+        end
+    end
+
+    @testset "drain finishes the current handler and stops the pipeline" begin
+        entered = Channel{String}(2)
+        release = Base.Event()
+        s = HTTP.serve!(0) do request
+            put!(entered, request.target)
+            wait(release)
+            HTTP.Response(200, "ok")
+        end
+        client = connect(s)
+        try
+            write(client, GET * "\r\nGET /next HTTP/1.1\r\nHost: x\r\n" * FINAL)
+            @test take!(entered) == "/"
+            closing = Threads.@spawn close(s)
+            while isopen(s)
+                yield()
+            end
+            notify(release)
+            @test String(read(client)) == OK
+            wait(closing)
+            @test !isready(entered)
+            @test isempty(HTTP._server_conns(s))
+        finally
+            notify(release)
+            close(client)
+            HTTP.forceclose(s)
+        end
+    end
+
+    @testset "shutdown reaches partial pipelines and HTTP/2 setup" begin
+        for prefix in (GET * "\r\n" * "GET / HT", String(copy(HTTP._H2_PREFACE)), "PRI * HTTP/2.0\r\n\r\n")
+            s = HTTP.serve!(handler, 0)
+            client = connect(s)
+            try
+                write(client, prefix)
+                if startswith(prefix, "GET")
+                    @test String(read(client, sizeof(OK))) == OK
+                else
+                    wait_for_active_connection(s)
+                end
+                close(s)
+                @test isempty(HTTP._server_conns(s))
+            finally
+                close(client)
+                HTTP.forceclose(s)
+            end
+        end
+    end
+
+    @testset "force close during upgrade waits for application registration before onclose" begin
+        WS = HTTP.WebSockets
+        upgraded, release = Base.Event(), Base.Event()
+        registered = Channel{Nothing}(1)
+        closed = Channel{Bool}(2)
+        s = HTTP.listen!(0) do stream
+            WS.upgrade(stream; onmessage=Returns(nothing), onclose=ws -> put!(closed, isready(registered)))
+            notify(upgraded)
+            wait(release)
+            put!(registered, nothing)
+        end
+        ws = WS.open(replace(url(s), "http" => "ws"))
+        try
+            wait(upgraded)
+            HTTP.forceclose(s)
+            @test isempty(HTTP._server_conns(s))
+            @test !isready(closed)
+            notify(release)
+            @test take!(closed)
+            @test !isready(closed)
+        finally
+            notify(release)
+            close(ws)
+            HTTP.forceclose(s)
+        end
+    end
+
+    @testset "force close retires a WebSocket once after its last callback" begin
+        WS = HTTP.WebSockets
+        started, release = Base.Event(), Base.Event()
+        closed = Channel{Bool}(2)
+        s = HTTP.listen!(0) do stream
+            WS.upgrade(stream; onmessage = (ws, msg) -> begin
+                notify(started)
+                wait(release)
+            end, onclose = ws -> put!(closed, WS.isclosed(ws)))
+        end
+        ws = WS.open(replace(url(s), "http" => "ws"))
+        try
+            WS.send(ws, "block")
+            wait(started)
+            @sync begin
+                Threads.@spawn close(s)
+                Threads.@spawn close(s; timeout=0)
+                Threads.@spawn HTTP.forceclose(s)
+            end
+            @test isempty(HTTP._server_conns(s))
+            @test !isready(closed)
+            notify(release)
+            @test take!(closed)
+            @test !isready(closed)
+        finally
+            notify(release)
+            close(ws)
+            HTTP.forceclose(s)
+        end
+    end
+
+    @testset "listen!(server) pool and stream request isolation" begin
+        s = HTTP.Server(address="127.0.0.1:0", stream=true, handler=stream -> begin
+            previous = get(task_local_storage(), :prior, false)
+            task_local_storage(:prior, true)
+            HTTP.startread(stream)
+            HTTP.startwrite(stream)
+            write(stream, previous ? "leaked" : string(Threads.threadpool()))
+        end)
+        HTTP.listen!(s; threadpool=:default)
+        try
+            response = exchange(s, GET * "\r\n" * GET * FINAL)
+            @test count("default", response) == 2
+            @test !occursin("leaked", response)
+        finally
+            close(s)
+        end
+    end
+
 end
 
 end

@@ -1617,14 +1617,14 @@ end
         _write_h2_server_request_headers!(conn, HT.Encoder(), UInt32(1), address, "/slow")
         wait(started)
         tracked = only(HT._server_conns(server))
-        hook = tracked.shutdown_hook::HT._H2ShutdownHook
-        lock(hook.write_lock) do
+        control = (@atomic tracked.h2_control)::HT._H2ServerConnControl
+        lock(control.write_lock) do
             # Even a blocked GOAWAY must not postpone forced shutdown.
             closing = @async close(server; timeout = 0.01)
             wait(closing)
             @test HT._server_state(server) == HT._ServerState.CLOSED
             @test HT._conn_state(tracked) == HT._ConnState.CLOSED
-            @test !(@atomic hook.control.goaway_sent)
+            @test !(@atomic control.goaway_sent)
         end
     finally
         notify(release)
@@ -2597,7 +2597,7 @@ end
         state.handler_finished = true
         state.stream_done = true
         states[UInt32(1)] = state
-        tracked = HT._ServerConn(conn, ReentrantLock(), nothing, HT._ConnState.ACTIVE, Int64(0))
+        tracked = HT._ServerConn(conn, HT._ConnState.ACTIVE)
         HT._maybe_cleanup_h2_server_state!(tracked, states_lock, states, state, send_state)
         @test isempty(states)
         @test_throws Reseau.IOPoll.DeadlineExceededError readbytes!(conn, buf, 1)
@@ -3652,4 +3652,51 @@ end
     @test !isready(request_bodies)
     @test isready(stream_reads) && take!(stream_reads) isa HT.ProtocolError
     @test isempty(filter(record -> record.level >= Base.CoreLogging.Warn, logger.logs))
+end
+
+@testset "HTTP/2 drains buffered frames across turns without a new write" begin
+    s = HT.serve!(_ -> HT.Response(200), 0)
+    conn, reader = _open_raw_h2_server_conn(HT.server_addr(s))
+    try
+        io = IOBuffer()
+        n = 2 * HT._H2_FRAMES_PER_TURN + 1
+        for _ in 1:n
+            HT.write_frame!(io, HT.PingFrame(false, ntuple(UInt8, 8)))
+        end
+        _write_all_h2_server_raw!(conn, take!(io))
+        for _ in 1:n
+            frame = HT.read_frame!(reader)
+            @test frame isa HT.PingFrame && frame.ack
+        end
+    finally
+        close(conn)
+        HT.forceclose(s)
+    end
+end
+
+@testset "HTTP/2 force close cancels a handler waiting for request data" begin
+    entered = Channel{HT.RequestContext}(1)
+    finished = Base.Event()
+    s = HT.listen!(0) do stream
+        put!(entered, HT.get_request_context(stream.message))
+        try
+            HT.startread(stream)
+            read(stream)
+        finally
+            notify(finished)
+        end
+    end
+    address = HT.server_addr(s)
+    conn, reader = _open_raw_h2_server_conn(address)
+    try
+        _write_h2_server_request_headers!(conn, HT.Encoder(), UInt32(1), address, "/upload"; method="POST", end_stream=false)
+        context = take!(entered)
+        HT.forceclose(s)
+        wait(finished)
+        @test HT.canceled(context)
+        @test isempty(HT._server_conns(s))
+    finally
+        close(conn)
+        HT.forceclose(s)
+    end
 end

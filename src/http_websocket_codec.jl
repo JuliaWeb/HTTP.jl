@@ -1,4 +1,3 @@
-using Base64
 using EnumX
 using Random
 using Reseau: ByteMemory, bytememory
@@ -737,14 +736,15 @@ function ws_compute_accept_key(key::AbstractString)::String
 end
 
 function _ws_valid_handshake_key(key::AbstractString)::Bool
-    stripped = _strip_ows(String(key))
-    isempty(stripped) && return false
-    decoded = try
-        Base64.base64decode(stripped)
-    catch
-        return false
+    # A 16-byte nonce has 22 Base64 digits and two padding bytes. Check
+    # the wire format directly, without a dynamically dispatched decode pipe.
+    bytes = codeunits(_strip_ows(String(key)))
+    length(bytes) == 24 && bytes[23] == bytes[24] == 0x3d || return false
+    for i in 1:22
+        b = bytes[i]
+        (0x41 <= b <= 0x5a || 0x61 <= b <= 0x7a || 0x30 <= b <= 0x39 || b == 0x2b || b == 0x2f) || return false
     end
-    return length(decoded) == 16
+    return true
 end
 
 @inline function _ws_header_value_has_token(value::AbstractString, token::AbstractString, case_sensitive::Bool=false)::Bool

@@ -28,6 +28,9 @@ import .._log_handler_error
 import .._conn_tryread!
 import .._WebSocketCall
 import .._WS_TURN
+import .._WS_ABORT
+import .._WebSocketCallbacks
+import ..EventLoops
 import ..Client
 import ..CookieJar
 import ..COOKIEJAR
@@ -1699,8 +1702,8 @@ throws `WebSocketError`.
 Answer the handshake and return the `WebSocket` immediately. After the stream
 handler returns, the server calls `onmessage(ws, message)` for each message,
 one at a time and in order, and `onclose(ws)` once when the connection ends.
-No task belongs to the connection while it is idle, so this form suits many
-connections that are mostly quiet:
+On Linux, macOS and FreeBSD, idle connections share the server's event loops.
+Windows uses a task per connection.
 
 ```julia
 clients = Set{Any}()
@@ -1746,11 +1749,12 @@ function upgrade(stream::Stream; onmessage::F, onclose::G=Returns(nothing), kwar
     ws = _accept_websocket!(stream; kwargs...)
     ws.callbacks = true
     callbacks = _MessageCallbacks(ws, onmessage, onclose)
-    stream.tracked.websocket = _WebSocketCall(callbacks, _websocket_call(typeof(callbacks)))
+    call = _WebSocketCall(callbacks, _websocket_call(typeof(callbacks)))
+    @atomic stream.tracked.websocket = call
     return ws
 end
 
-struct _MessageCallbacks{W<:WebSocket,F,G}
+struct _MessageCallbacks{W<:WebSocket,F,G} <: _WebSocketCallbacks
     ws::W
     onmessage::F
     onclose::G
@@ -1761,9 +1765,17 @@ struct _RunCallbacks{C} <: Function end
 function (::_RunCallbacks{C})(w::_WebSocketCall) where {C}
     c = w.callbacks::C
     try
-        w.open = w.step == _WS_TURN ? _loop_turn!(c, w.closing, w.buf) : _deliver_messages!(c)
+        if w.step == _WS_ABORT
+            c.ws.readclosed || _queue_close!(c.ws, CloseFrameBody(1006, ""))
+        elseif w.step == _WS_TURN
+            _loop_turn!(c, w.closing, w.buf) && return nothing
+        else
+            _deliver_messages!(c) && return nothing
+        end
+        @atomic w.open = false
+        _finish_callbacks!(c)
     catch err
-        w.err = err
+        w.err = err isa Exception ? err : ErrorException("WebSocket callback threw a non-exception value")
     end
     return nothing
 end
@@ -1802,7 +1814,8 @@ function _deliver_messages!(c::_MessageCallbacks)::Bool
     ws = c.ws
     try
         while isready(ws.readchannel)
-            c.onmessage(ws, _take_message!(ws))
+            msg = _take_message!(ws)
+            EventLoops._with_clean_storage(() -> c.onmessage(ws, msg))
         end
     catch err
         if !(err isa WebSocketError)
@@ -1810,15 +1823,19 @@ function _deliver_messages!(c::_MessageCallbacks)::Bool
             close(ws, CloseFrameBody(1011, "unexpected server websocket error"))
         end
     end
-    ws.readclosed || return true
+    return !ws.readclosed
+end
+
+function _finish_callbacks!(c::_MessageCallbacks)
+    ws = c.ws
     body = ws.closebody
     close(ws, body === nothing ? CloseFrameBody(1000, "") : body::CloseFrameBody)
     try
-        c.onclose(ws)
+        EventLoops._with_clean_storage(() -> c.onclose(ws))
     catch err
         _log_handler_error(err, catch_backtrace(), ws.handshake_request, ws.stream)
     end
-    return false
+    return nothing
 end
 
 # Answers the handshake and takes the connection away from the HTTP/1 code.
@@ -1870,18 +1887,18 @@ function _accept_websocket!(
         throw(WebSocketError(CloseFrameBody(1002, "websocket upgrade rejected with status $(response.status)")))
     end
 
-    # The server loop armed a body read-deadline before invoking the handler and
-    # only clears it after the handler returns (i.e. after this whole session);
-    # clear it now so a long-lived socket is not torn down mid-session.
+    # The HTTP request body's deadline does not apply to WebSocket messages.
     _clear_deadlines!(conn)
+    return _upgraded_socket(stream, conn, response, maxframesize, maxfragmentation, compress)
+end
 
+# Specialize on the actual transport so the callback pointer and the frame
+# decoder both see a concrete WebSocket type in trimmed builds.
+function _upgraded_socket(stream::Stream, conn::C, response::Response, maxframesize, maxfragmentation, compress) where {C<:Union{TCP.Conn,TLS.Conn}}
     buffered = stream.reader isa _ConnReader ? _take_conn_reader_buffer!(stream.reader::_ConnReader) : UInt8[]
-    close_transport! = let conn = conn
-        () -> _close_ws_server_conn!(conn)
-    end
     ws = WebSocket(
         conn,
-        close_transport!,
+        () -> _close_ws_server_conn!(conn),
         subprotocol=header(response.headers, "Sec-WebSocket-Protocol"),
         maxframesize=maxframesize,
         maxfragmentation=maxfragmentation,

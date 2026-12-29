@@ -2536,15 +2536,17 @@ end
     try
         response_task = errormonitor(Threads.@spawn HT.get!(client, address, "/slow"))
         take!(started)
-        @test HT._begin_shutdown!(server)
-        HT._close_listener!(server)
-        HT._request_conn_shutdowns!(server)
-        @test !HT._close_idle_conns!(server)
+        closing = Threads.@spawn close(server)
+        while isopen(server)
+            yield()
+        end
+        @test !istaskdone(closing)
         put!(release, nothing)
         response = fetch(response_task)
         @test response.status == 200
         @test String(_read_all_server_bytes(response.body)) == "ok"
-        close(server)
+        wait(closing)
+        @test isempty(HT._server_conns(server))
         @test !isopen(server)
     finally
         close(client.transport)

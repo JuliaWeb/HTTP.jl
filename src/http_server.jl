@@ -19,8 +19,7 @@ end
     NEW = 0
     ACTIVE = 1
     IDLE = 2
-    HIJACKED = 3
-    CLOSED = 4
+    CLOSED = 3
 end
 
 @enumx _ServerStreamWriteMode::UInt8 begin
@@ -32,60 +31,70 @@ end
 end
 
 mutable struct _H2ServerConnControl
+    const write_lock::ReentrantLock
     @atomic shutdown_requested::Bool
     @atomic goaway_sent::Bool
     @atomic graceful_last_stream_id::UInt32
 end
 
 function _H2ServerConnControl()
-    return _H2ServerConnControl(false, false, UInt32(0))
+    return _H2ServerConnControl(ReentrantLock(), false, false, UInt32(0))
 end
 
-# HTTP/2 is the only protocol with a shutdown notification. Store its concrete
-# state rather than a closure, so graceful shutdown is statically dispatched
-# under juliac --trim.
-struct _H2ShutdownHook
-    write_lock::ReentrantLock
-    control::_H2ServerConnControl
-end
-
-@enum _WebSocketStep _WS_DELIVER _WS_TURN
+@enum _WebSocketStep _WS_DELIVER _WS_TURN _WS_ABORT
+abstract type _WebSocketCallbacks end
 
 # Runs a WebSocket whose messages go to callbacks. The server does not know the
 # callbacks' types, so it calls through a compiled pointer, keeping trimmed
 # builds statically resolvable.
 mutable struct _WebSocketCall
-    const callbacks::Any
+    const callbacks::_WebSocketCallbacks
+    const lock::ReentrantLock
     const call::Ptr{Cvoid}
     step::_WebSocketStep
     closing::Bool
     buf::Vector{UInt8}
-    open::Bool
-    err::Any
-    _WebSocketCall(callbacks, call) = new(callbacks, call, _WS_DELIVER, false, UInt8[], true, nothing)
+    # The upgrading handler may still be registering the WebSocket with the
+    # application. Enable callbacks only once the handler has returned.
+    @atomic open::Bool
+    err::Union{Nothing,Exception}
+    _WebSocketCall(callbacks, call) = new(callbacks, ReentrantLock(), call, _WS_DELIVER, false, _NO_INPUT, false, nothing)
 end
 
 # Returns whether the WebSocket is still open.
 function _run!(w::_WebSocketCall, step::_WebSocketStep, closing::Bool, buf::Vector{UInt8})::Bool
-    w.step = step
-    w.closing = closing
-    w.buf = buf
-    ccall(w.call, Cvoid, (Ref{_WebSocketCall},), w)
-    w.buf = _NO_INPUT
-    w.err === nothing || throw(w.err)
-    return w.open
+    @lock w.lock begin
+        (@atomic w.open) || return false
+        w.step = step
+        w.closing = closing
+        w.buf = buf
+        w.err = nothing
+        try
+            ccall(w.call, Cvoid, (Ref{_WebSocketCall},), w)
+        finally
+            w.buf = _NO_INPUT
+        end
+        w.err === nothing || throw(w.err)
+        return @atomic w.open
+    end
+end
+
+function _abort_websocket!(w::_WebSocketCall, pool::Symbol)
+    # Never wait for a blocked onmessage or run user code on the supervisor.
+    # The call lock serializes onclose with the last message.
+    (@atomic w.open) || return nothing
+    EventLoops._spawn_on_pool(EventLoops._resolve_threadpool(pool)) do
+        _run!(w, _WS_ABORT, true, _NO_INPUT)
+    end
+    return nothing
 end
 
 mutable struct _ServerConn
-    conn::Union{TCP.Conn,TLS.Conn}
-    lock::ReentrantLock
-    shutdown_hook::Union{Nothing,_H2ShutdownHook}
+    const conn::Union{TCP.Conn,TLS.Conn}
     @atomic state::_ConnState.T
-    const accepted_unix_sec::Int64
-    # Receives incoming data once upgraded to a callback WebSocket.
-    websocket::Union{Nothing,_WebSocketCall}
-    _ServerConn(conn, lock=ReentrantLock(), shutdown_hook=nothing, state=_ConnState.NEW, accepted=floor(Int64, time())) =
-        new(conn, lock, shutdown_hook, state, accepted, nothing)
+    @atomic h2_control::Union{Nothing,_H2ServerConnControl}
+    @atomic websocket::Union{Nothing,_WebSocketCall}
+    _ServerConn(conn, state=_ConnState.NEW) = new(conn, state, nothing, nothing)
 end
 
 Base.hash(conn::_ServerConn, h::UInt) = hash(objectid(conn), h)
@@ -109,8 +118,7 @@ const _SERVER_DEFAULT_MAX_BODY_BYTES = Int64(64 * 1024 * 1024)
 An HTTP server, returned by [`serve!`](@ref) and [`listen!`](@ref).
 [`port`](@ref) returns its port. `close(server)` stops accepting connections and
 waits for the requests in progress to finish, [`forceclose`](@ref) closes every
-connection at once, and `wait(server)` returns when the server stops accepting
-connections.
+connection at once, and `wait(server)` returns after shutdown and draining.
 
 By default server tasks, including handlers, run on Julia's `:interactive` thread pool.
 Start Julia with interactive threads (such as `--threads=1,4`), or pass
@@ -152,6 +160,7 @@ mutable struct Server{F}
     lock::ReentrantLock
     listener::Union{Nothing,TCP.Listener,TLS.Listener}
     serve_task::Union{Nothing,Task}
+    control::Union{Nothing,EventLoops._Control}
     active_conns::Set{_ServerConn}
     bound_address::Union{Nothing,String}
     bound_port::Int
@@ -211,6 +220,7 @@ function Server(;
         ReentrantLock(),
         nothing,
         nothing,
+        nothing,
         Set{_ServerConn}(),
         nothing,
         0,
@@ -223,6 +233,11 @@ end
 # are visible to the handler only through `Base.invokelatest`.
 @inline _call_handler(server, x) =
     server.invokelatest ? Base.invokelatest(_LatestCall(server.handler), x) : server.handler(x)
+
+# Several pipelined handlers can share a turn. Isolate their task-local
+# storage and capture the current request by value for the trim compiler.
+@inline _call_pipelined_handler(server, x) =
+    EventLoops._with_clean_storage(() -> _call_handler(server, x))
 
 # `juliac --trim` replaces `Base.invokelatest` with a method that only passes its
 # function on. Julia does not specialize such a method on an argument of type
@@ -494,36 +509,22 @@ end
 end
 
 @inline function _set_conn_state!(conn::_ServerConn, state::_ConnState.T)::Nothing
-    @atomic :release conn.state = state
-    return nothing
-end
-
-function _set_conn_shutdown_hook!(conn::_ServerConn, hook::Union{Nothing,_H2ShutdownHook})::Nothing
-    lock(conn.lock)
-    try
-        conn.shutdown_hook = hook
-    finally
-        unlock(conn.lock)
+    # A handler returning after forced retirement cannot reopen the tracker.
+    old = _conn_state(conn)
+    while old != state && old != _ConnState.CLOSED
+        old, changed = @atomicreplace conn.state old => state
+        changed && break
     end
-    return nothing
-end
-
-function _notify_conn_shutdown!(conn::_ServerConn, write_deadline_ns::Int64)::Nothing
-    hook = nothing
-    lock(conn.lock)
-    try
-        hook = conn.shutdown_hook
-    finally
-        unlock(conn.lock)
-    end
-    hook === nothing && return nothing
-    _request_h2_conn_shutdown!(conn.conn, hook.write_lock, hook.control, write_deadline_ns)
     return nothing
 end
 
 @inline function _server_shutting_down(server::Server)::Bool
     state = _server_state(server)
-    return state == _ServerState.CLOSING || state == _ServerState.CLOSED
+    state == _ServerState.INITIAL && return false
+    state == _ServerState.RUNNING || return true
+    # A caller-supplied listener can also be closed directly.
+    listener = server.listener
+    return listener === nothing || !isopen(listener)
 end
 
 @inline _require_server_stream(::Stream{false}) = nothing
@@ -589,18 +590,14 @@ end
 """
     isopen(server) -> Bool
 
-Return `true` while `server` can still accept or finish serving connections.
+Return `true` before startup and while the listener is accepting connections.
+Use `wait(server)` to wait for draining to finish.
 """
 function Base.isopen(server::Server)::Bool
-    state = _server_state(server)
-    state == _ServerState.CLOSED && return false
-    lock(server.lock)
-    try
+    return @lock server.lock begin
+        state = _server_state(server)
         listener = server.listener
-        listener === nothing && return state == _ServerState.INITIAL
-        return state == _ServerState.RUNNING
-    finally
-        unlock(server.lock)
+        state == _ServerState.INITIAL || (state == _ServerState.RUNNING && listener !== nothing && isopen(listener))
     end
 end
 
@@ -610,13 +607,7 @@ end
 Block until the server task exits.
 """
 function Base.wait(server::Server)::Nothing
-    task = nothing
-    lock(server.lock)
-    try
-        task = server.serve_task
-    finally
-        unlock(server.lock)
-    end
+    task = @lock server.lock server.serve_task
     task === nothing && return nothing
     wait(task::Task)
     return nothing
@@ -638,27 +629,6 @@ function _listener_bound_address(listener::Union{TCP.Listener,TLS.Listener})::Tu
     end
     addr = laddr::TCP.SocketAddrV6
     return (string(addr), Int(addr.port))
-end
-
-function _mark_server_listening!(server::Server, listener::Union{TCP.Listener,TLS.Listener})::Nothing
-    bound_address, bound_port = _listener_bound_address(listener)
-    lock(server.lock)
-    try
-        server.listener = listener
-        server.bound_address = bound_address
-        server.bound_port = bound_port
-    finally
-        unlock(server.lock)
-    end
-    _set_server_state!(server, _ServerState.RUNNING)
-    return nothing
-end
-
-function _accept_server_conn!(listener::Union{TCP.Listener,TLS.Listener})
-    if listener isa TLS.Listener
-        return TLS.accept(listener::TLS.Listener)
-    end
-    return TCP.accept(listener::TCP.Listener)
 end
 
 function _close_server_transport!(conn::Union{TCP.Conn,TLS.Conn})::Nothing
@@ -687,15 +657,6 @@ function _close_server_write!(conn::Union{TCP.Conn,TLS.Conn})::Nothing
         TLS.closewrite(conn::TLS.Conn)
     else
         TCP.closewrite(conn::TCP.Conn)
-    end
-    return nothing
-end
-
-function _close_server_listener!(listener::Union{TCP.Listener,TLS.Listener})::Nothing
-    if listener isa TLS.Listener
-        TLS.close(listener::TLS.Listener)
-    else
-        TCP.close(listener::TCP.Listener)
     end
     return nothing
 end
@@ -733,144 +694,35 @@ function _listen_address(server::Server)::String
     return HostResolvers.join_host_port(host, 0)
 end
 
-function _track_conn!(server::Server, tracked::_ServerConn)::Nothing
-    lock(server.lock)
-    try
+function _track_conn!(server::Server, tracked::_ServerConn)::Bool
+    @lock server.lock begin
+        _server_shutting_down(server) && return false
         push!(server.active_conns, tracked)
-    finally
-        unlock(server.lock)
     end
-    return nothing
+    return true
 end
 
 function _untrack_conn!(server::Server, tracked::_ServerConn)::Nothing
-    lock(server.lock)
-    try
-        delete!(server.active_conns, tracked)
-    finally
-        unlock(server.lock)
-    end
+    @lock server.lock delete!(server.active_conns, tracked)
     return nothing
 end
 
 function _server_conns(server::Server)::Vector{_ServerConn}
-    tracked = _ServerConn[]
-    lock(server.lock)
-    try
-        append!(tracked, server.active_conns)
-    finally
-        unlock(server.lock)
-    end
-    return tracked
-end
-
-function _request_conn_shutdowns!(server::Server, deadline_ns::Int64=Int64(0))::Nothing
-    for tracked in _server_conns(server)
-        write_deadline = _server_write_deadline_ns(server)
-        if deadline_ns > 0
-            Int64(time_ns()) >= deadline_ns && break
-            write_deadline = write_deadline == 0 ? deadline_ns : min(write_deadline, deadline_ns)
-        end
-        _notify_conn_shutdown!(tracked, write_deadline)
-    end
-    return nothing
-end
-
-function _close_server_conn!(tracked::_ServerConn)::Nothing
-    _set_conn_state!(tracked, _ConnState.CLOSED)
-    @try_ignore begin
-        _close_server_transport!(tracked.conn)
-    end
-    return nothing
+    return @lock server.lock collect(server.active_conns)
 end
 
 @inline function _finalize_server_conn!(server::Server, tracked::_ServerConn)::Nothing
     _clear_deadlines!(server, tracked.conn)
-    _close_server_conn!(tracked)
-    _untrack_conn!(server, tracked)
-    return nothing
-end
-
-function _close_listener!(server::Server)::Nothing
-    listener = nothing
-    lock(server.lock)
-    try
-        listener = server.listener
-        server.listener = nothing
-    finally
-        unlock(server.lock)
-    end
-    listener === nothing && return nothing
-    @try_ignore begin
-        _close_server_listener!(listener::Union{TCP.Listener,TLS.Listener})
-    end
-    return nothing
-end
-
-function _close_idle_conns!(server::Server)::Bool
-    tracked_conns = _server_conns(server)
-    isempty(tracked_conns) && return true
-    now_sec = floor(Int64, time())
-    for tracked in tracked_conns
-        state = _conn_state(tracked)
-        if state == _ConnState.IDLE
-            _close_server_conn!(tracked)
-            continue
-        end
-        if state == _ConnState.NEW
-            state_sec = tracked.accepted_unix_sec
-            if state_sec != 0 && state_sec < now_sec - 5
-                _close_server_conn!(tracked)
-            end
-        end
-    end
-    return isempty(_server_conns(server))
-end
-
-function _begin_shutdown!(server::Server)::Bool
-    lock(server.lock)
-    try
-        state = _server_state(server)
-        if state == _ServerState.CLOSING || state == _ServerState.CLOSED
-            return false
-        end
-        _set_server_state!(server, _ServerState.CLOSING)
-        return true
-    finally
-        unlock(server.lock)
-    end
-end
-
-function _forceclose_server_conn!(tracked::_ServerConn)::Nothing
-    _set_conn_state!(tracked, _ConnState.CLOSED)
-    conn = tracked.conn
-    # Close the underlying TCP socket directly so forced teardown never blocks
-    # waiting to send a TLS close_notify alert.
-    tcp = conn isa TLS.Conn ? (conn::TLS.Conn).tcp : conn::TCP.Conn
-    @try_ignore TCP.close(tcp)
+    @try_ignore _close_server_transport!(tracked.conn)
     return nothing
 end
 
 """
     forceclose(server)
 
-Stop `server` at once: stop accepting connections and close every open
-connection, including those with requests in progress.
+Stop accepting and close every connection, including requests in progress.
 """
-function forceclose(server::Server)::Nothing
-    _begin_shutdown!(server)
-    _close_listener!(server)
-    for tracked in _server_conns(server)
-        _forceclose_server_conn!(tracked)
-    end
-    wait(server)
-    for tracked in _server_conns(server)
-        _forceclose_server_conn!(tracked)
-        _untrack_conn!(server, tracked)
-    end
-    _set_server_state!(server, _ServerState.CLOSED)
-    return nothing
-end
+forceclose(server::Server) = close(server; timeout=0)
 
 """
     close(server; timeout=nothing)
@@ -882,37 +734,22 @@ grace period ends. Zero gives no grace period. By default there is no deadline.
 Closing a connection does not interrupt a handler performing unrelated work.
 """
 function Base.close(server::Server; timeout::Union{Nothing,Real}=nothing)::Nothing
-    deadline_ns = Int64(0)
-    if timeout !== nothing
+    deadline = if timeout === nothing
+        IOPoll.NEVER
+    else
         isfinite(timeout) && timeout >= 0 || throw(ArgumentError("close timeout must be finite and nonnegative"))
-        start_ns = Int64(time_ns())
-        budget = Float64(timeout) * 1.0e9
-        deadline_ns = budget >= typemax(Int64) - start_ns ? typemax(Int64) : start_ns + round(Int64, budget)
+        EventLoops._deadline_from_timeout_ns(EventLoops._drain_timeout_ns(timeout))
     end
-    _server_state(server) == _ServerState.CLOSED && return nothing
-    _begin_shutdown!(server)
-    _close_listener!(server)
-    if timeout !== nothing && timeout == 0
-        return forceclose(server)
+    control = @lock server.lock begin
+        server.control === nothing && return _set_server_state!(server, _ServerState.CLOSED)
+        @atomicreplace server.state _ServerState.RUNNING => _ServerState.CLOSING
+        server.control
     end
-    task = lock(server.lock) do
-        server.serve_task
-    end
-    if task !== nothing && !istaskdone(task)
-        if deadline_ns == 0
-            wait(task)
-        else
-            poll_s = 0.001
-            while !istaskdone(task)
-                remaining_ns = deadline_ns - Int64(time_ns())
-                remaining_ns <= 0 && return forceclose(server)
-                IOPoll.sleep(min(poll_s, remaining_ns * 1.0e-9))
-                poll_s = min(poll_s * 2, 0.05)
-            end
-            wait(task)
-        end
-    end
-    _set_server_state!(server, _ServerState.CLOSED)
+    # Reseau owns every accepted socket, including handshakes and connections
+    # still in setup. Concurrent callers can only shorten the drain deadline.
+    close(control.listener)
+    EventLoops._stop!(control, deadline)
+    wait(server)
     return nothing
 end
 
@@ -1331,31 +1168,30 @@ function _drain_before_close!(conn::Union{TCP.Conn,TLS.Conn})::Nothing
 end
 
 # Handle one buffered request and return whether the connection can be reused.
-# When the fast path has already called the handler, specializing on
-# `Some(response)` keeps that result separate from the response types of later
-# requests so `juliac --trim` can resolve the writer statically.
 function _serve_h1_request!(server::Server, tracked::_ServerConn, request::Request,
-                            write_buffer::Vector{UInt8}, pending::Union{Nothing,Some}=nothing)::Bool
-    if pending === nothing
-        handler_request = try
-            _write_continue_before_buffering!(tracked.conn, request, server.max_body_bytes)
-            _buffer_server_request(request, server.max_body_bytes)
-        catch err
-            status = _server_error_status(err)
-            _try_write_server_error!(tracked.conn, request, status === nothing ? 500 : status::Int)
-            return false
-        end
-        response = try
-            _call_handler(server, handler_request)
-        catch err
-            _log_handler_error(err, catch_backtrace(), request, tracked.conn)
-            _try_write_server_error!(tracked.conn, request, 500)
-            return false
-        end
-    else
-        handler_request = request
-        response = something(pending)
+                            write_buffer::Vector{UInt8})::Bool
+    handler_request = try
+        _write_continue_before_buffering!(tracked.conn, request, server.max_body_bytes)
+        _buffer_server_request(request, server.max_body_bytes)
+    catch err
+        status = _server_error_status(err)
+        _try_write_server_error!(tracked.conn, request, status === nothing ? 500 : status::Int)
+        return false
     end
+    response = try
+        _call_pipelined_handler(server, handler_request)
+    catch err
+        _log_handler_error(err, catch_backtrace(), request, tracked.conn)
+        _try_write_server_error!(tracked.conn, request, 500)
+        return false
+    end
+    return _write_h1_response!(server, tracked, handler_request, response, write_buffer)
+end
+
+# Both request paths have already called the handler. Pass its result directly
+# so a router's union of response types stays visible to the trim compiler.
+function _write_h1_response!(server::Server, tracked::_ServerConn, request::Request,
+                             response, write_buffer::Vector{UInt8})::Bool
     if !(response isa Response)
         @error "server handler must return HTTP.Response, got $(typeof(response))"
         _try_write_server_error!(tracked.conn, request, 500)
@@ -1365,9 +1201,9 @@ function _serve_h1_request!(server::Server, tracked::_ServerConn, request::Reque
     # Build the head before writing anything, so that a response
     # that cannot be sent, such as one whose streaming body was
     # already sent (#1333) or one with an invalid header, gets 500.
-    peer_http10 = handler_request.proto_minor == UInt8(0)
+    peer_http10 = request.proto_minor == UInt8(0)
     head, use_chunked, trailer_values, allows_body = try
-        _response_head(response, _is_head_request(handler_request), peer_http10, write_buffer)
+        _response_head(response, _is_head_request(request), peer_http10, write_buffer)
     catch err
         _log_handler_error(err, catch_backtrace(), request, tracked.conn)
         _close_response_body!(response)
@@ -1389,7 +1225,7 @@ function _serve_h1_request!(server::Server, tracked::_ServerConn, request::Reque
         _close_response_body!(response)
     end
     _clear_deadlines!(server, tracked.conn)
-    if _request_wants_close(handler_request) || _response_wants_close(response)
+    if _request_wants_close(request) || _response_wants_close(response)
         return false
     end
     # A body sent without a length or chunking ends only when the connection closes.
@@ -1400,21 +1236,12 @@ end
 # Answer HTTP/1 requests buffered in `reader` and return whether the connection
 # should remain open for the next event-loop turn.
 function _serve_h1_requests!(
-    server::Server, tracked::_ServerConn, reader::_ConnReader,
-    header_deadline_armed::Bool=false, after_reply::Bool=false,
+    server::Server, c, reader::_ConnReader,
 )::Bool
+    tracked = c.tracked
     write_buffer = UInt8[]
     while true
-        if after_reply
-            _conn_reader_available(reader) == 0 && return true
-        end
-        _server_shutting_down(server) && _conn_reader_available(reader) == 0 && return false
-        header_deadline_armed || _set_read_deadline_for_header!(server, tracked.conn)
-        header_deadline_armed = false
         request = try
-            # A peer that closes before its first byte sent no request, so it
-            # gets no 400.
-            _conn_reader_available(reader) == 0 && _fill_conn_reader!(reader) == 0 && return false
             read_request(reader; max_header_bytes=server.max_header_bytes)
         catch err
             action = _classify_server_conn_error(err::Exception)
@@ -1444,7 +1271,7 @@ function _serve_h1_requests!(
             # the request body via stream.request_body, not stream.reader.
             stream.reader = reader
             try
-                _call_handler(server, stream)
+                _call_pipelined_handler(server, stream)
                 if !(@atomic :acquire stream.write_closed)
                     closewrite(stream)
                 end
@@ -1452,18 +1279,17 @@ function _serve_h1_requests!(
                 # marks the response to close the connection.
                 body_unread = !_stream_request_body_fully_consumed(stream)
                 closeread(stream)
+                (@atomic tracked.websocket) === nothing || return true
                 _clear_deadlines!(server, tracked.conn)
                 if body_unread
                     @try_ignore _close_server_write!(tracked.conn)
                     _drain_before_close!(tracked.conn)
                     return false
                 end
-                _server_shutting_down(server) && return false
                 if _request_wants_close(request) || _response_wants_close(stream.response)
                     return false
                 end
             catch err
-                tracked.websocket = nothing
                 # Failed reads or writes on the connection and WebSocket closes come from the peer.
                 (err === stream.io_error || err isa WebSockets.WebSocketError) ||
                     _log_handler_error(err, catch_backtrace(), request, tracked.conn)
@@ -1499,12 +1325,26 @@ function _serve_h1_requests!(
                 stream.write_mode == _ServerStreamWriteMode.IDENTITY && (@atomic :acquire stream.head_committed) &&
                     _reset_server_transport!(tracked.conn)
                 return false
+            finally
+                websocket = @atomic tracked.websocket
+                if websocket !== nothing
+                    @atomic websocket.open = true
+                    # Retirement can race the upgrade or precede publication.
+                    (@atomic tracked.state) == _ConnState.CLOSED && _abort_websocket!(websocket, server.threadpool)
+                end
             end
         else
             _serve_h1_request!(server, tracked, request, write_buffer) || return false
-            _server_shutting_down(server) && _conn_reader_available(reader) == 0 && return false
         end
-        after_reply = true
+        _conn_reader_available(reader) == 0 && return true
+        _server_shutting_down(server) && return false
+        _set_read_deadline_for_header!(server, tracked.conn)
+        if !_head_arrived(reader.buf, reader.next, reader.stop)
+            c.after_reply = true
+            c.input = reader.buf[reader.next:reader.stop]
+            _awaits_head(server, c, length(c.input)) && return true
+            c.input = _NO_INPUT
+        end
     end
 end
 
@@ -1532,23 +1372,23 @@ end
 
 function _check_server_startable(server::Server)::Nothing
     state = _server_state(server)
-    state == _ServerState.CLOSED && throw(ProtocolError("closed servers cannot be restarted"))
+    state in (_ServerState.CLOSED, _ServerState.CLOSING) && throw(ProtocolError("closed servers cannot be restarted"))
     state == _ServerState.RUNNING && throw(ProtocolError("server is already running"))
     return nothing
 end
 
 """
-    listen!(server) -> Server
+    listen!(server; threadpool=server.threadpool) -> Server
 
 Start `server`, made with the [`Server`](@ref) constructor, in the background
 and return it.
 """
-function listen!(server::Server; event_loop::Union{Nothing,Bool}=nothing)::Server
+function listen!(server::Server; threadpool::Symbol=server.threadpool, event_loop::Union{Nothing,Bool}=nothing)::Server
     _warn_server_event_loop_compat(event_loop)
     _check_server_startable(server)
     listener = _listen_tcp(server.network, _listen_address(server), server.backlog, server.reuseaddr)
     try
-        return _start_event_loops!(server, listener)
+        return _start_event_loops!(server, listener, threadpool)
     catch
         @try_ignore TCP.close(listener)
         rethrow()

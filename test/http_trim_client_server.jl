@@ -1,12 +1,40 @@
 include("trim_workload_common.jl")
 
-function run_http_trim_client_server(event_loop::Bool=false)::Nothing
+# Exercise a deferred stream job in the trimmed server with a raw h2c client.
+function trim_server_h2_exchange(port::Int)::Nothing
+    conn = Reseau.TCP.connect(Reseau.TCP.loopback_addr(port))
+    try
+        fields = HT.HeaderField[
+            HT.HeaderField(":method", "GET", false),
+            HT.HeaderField(":path", "/string", false),
+            HT.HeaderField(":scheme", "http", false),
+            HT.HeaderField(":authority", "127.0.0.1:$(port)", false),
+        ]
+        io = IOBuffer()
+        write(io, HT._H2_PREFACE)
+        HT.write_frame!(io, HT.SettingsFrame(false, Pair{UInt16,UInt32}[]))
+        HT.write_frame!(io, HT.HeadersFrame(UInt32(1), true, true, HT.encode_header_block(HT.Encoder(), fields)))
+        write(conn, take!(io))
+        reader = HT._ConnReader(conn)
+        while true
+            frame = HT.read_frame!(reader)
+            frame isa Union{HT.SettingsFrame, HT.HeadersFrame, HT.WindowUpdateFrame} && continue
+            frame isa HT.DataFrame && frame.end_stream && String(frame.data) == "hello" ||
+                error("unexpected HTTP/2 response")
+            return nothing
+        end
+    finally
+        close(conn)
+    end
+end
+
+function run_http_trim_client_server()::Nothing
     server = nothing
     try
         # Three response body types, as a framework's handler returns: with
         # the server's own 500 response, the HTTP/1 and HTTP/2 writes must
         # stay statically dispatched for each of them.
-        server = HT.serve!("127.0.0.1", 0; listenany = true, event_loop = event_loop) do request
+        server = HT.serve!("127.0.0.1", 0; listenany = true) do request
             request.method == "GET" || return trim_text_response("missing"; status = 404)
             request.target == "/string" && return HT.Response(200, "hello")
             request.target == "/bytes" && return HT.Response(200, collect(codeunits("hello")))
@@ -15,6 +43,7 @@ function run_http_trim_client_server(event_loop::Bool=false)::Nothing
         end
 
         port = HT.port(server)
+        trim_server_h2_exchange(port)
         response = trim_raw_http_exchange(port,
             "GET /hello HTTP/1.1\r\n" *
             "Host: 127.0.0.1:$(port)\r\n" *
@@ -160,7 +189,6 @@ function @main(args::Vector{String})::Cint
         run_http_trim_stream_body_reads()
         run_http_trim_streamhandler()
         run_http_trim_compression()
-        HT._EVENT_LOOP_SUPPORTED && run_http_trim_client_server(true)
         run_http_trim_client_server()
     finally
         yield()
