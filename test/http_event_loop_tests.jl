@@ -249,7 +249,7 @@ end
                     yield()
                 end
                 idle = only(HTTP._server_conns(s)).conn
-                @test (@atomic Reseau.EventLoops._pfd(idle).pd.rd_ns) == 0
+                @test (@atomic Reseau.TCP._pfd(idle).pd.rd_ns) == 0
                 write(c, "GET / HT")
                 @test startswith(String(read(c)), "HTTP/1.1 408")
                 close(c)

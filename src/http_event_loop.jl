@@ -22,10 +22,10 @@ const _NO_INPUT = UInt8[]
 @inline _conn_tryread!(conn::TLS.Conn, buf::AbstractVector{UInt8}) = TLS.tryread!(conn, buf)
 
 function _start_event_loops!(server::S, listener::L, threadpool::Symbol=server.threadpool)::S where {S<:Server,L<:Union{TCP.Listener,TLS.Listener}}
-    pool = EventLoops._resolve_threadpool(threadpool)
+    pool = TCP._resolve_threadpool(threadpool)
     isopen(listener) || throw(IOPoll.NetClosingError())
     effective_listener = _limit_handshakes(server, listener)
-    control = EventLoops._Control(effective_listener, IOPoll.NEVER)
+    control = TCP._Control(effective_listener, IOPoll.NEVER)
     ready = Threads.Event(true)
     # Publish the listener, task and fully initialized loop handles together.
     # The accept task signals readiness without taking server.lock.
@@ -36,9 +36,9 @@ function _start_event_loops!(server::S, listener::L, threadpool::Symbol=server.t
         server.threadpool = threadpool
         server.bound_address, server.bound_port = _listener_bound_address(listener)
         _set_server_state!(server, _ServerState.RUNNING)
-        server.serve_task = EventLoops._spawn_on_pool(pool) do
+        server.serve_task = TCP._spawn_on_pool(pool) do
             try
-                EventLoops._accept(
+                TCP._accept(
                     (conn, c, buf) -> _loop_turn!(server, conn, c, buf),
                     effective_listener;
                     setup = conn -> _loop_conn(server, conn),
@@ -46,7 +46,7 @@ function _start_event_loops!(server::S, listener::L, threadpool::Symbol=server.t
                     control = control,
                     ready = ready,
                     onjob = _run_h2_stream_job!,
-                    job_type = Val(_H2StreamJob{S,EventLoops._conn_type(effective_listener)}),
+                    job_type = Val(_H2StreamJob{S,TCP._conn_type(effective_listener)}),
                 )
             finally
                 _set_server_state!(server, _ServerState.CLOSED)
@@ -85,7 +85,7 @@ end
 
 # Socket retirement also covers closes outside the reader, including a
 # forced shutdown while a handler is blocked on unrelated work.
-function EventLoops._retire!(c::_LoopConn)
+function TCP._retire!(c::_LoopConn)
     tracked = c.tracked
     _set_conn_state!(tracked, _ConnState.CLOSED)
     try

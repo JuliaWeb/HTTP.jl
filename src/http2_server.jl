@@ -1685,7 +1685,7 @@ function _dispatch_h2_stream!(s::_H2Serving, state::_H2ServerStreamState)::Bool
     end
     fields = decoded_headers::Vector{HeaderField}
     job = _H2StreamJob(s, state, fields)
-    EventLoops._defer!(_run_h2_stream_job!, conn, job)
+    TCP._defer!(_run_h2_stream_job!, conn, job)
     return false
 end
 
@@ -1866,7 +1866,7 @@ function _serve_h2_frames!(s::_H2Serving{S,C})::Bool where {S<:Server,C<:Union{T
             _handle_h2_frame!(s, conn, frame)
         end
         # More frames may already be in the reader, invisible to the OS poller.
-        EventLoops._request_turn!(conn)
+        TCP._request_turn!(conn)
         keep = true
         return true
     catch err

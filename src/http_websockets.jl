@@ -30,7 +30,6 @@ import .._WebSocketCall
 import .._WS_TURN
 import .._WS_ABORT
 import .._WebSocketCallbacks
-import ..EventLoops
 import ..Client
 import ..CookieJar
 import ..COOKIEJAR
@@ -1815,7 +1814,7 @@ function _deliver_messages!(c::_MessageCallbacks)::Bool
     try
         while isready(ws.readchannel)
             msg = _take_message!(ws)
-            EventLoops._with_clean_storage(() -> c.onmessage(ws, msg))
+            TCP._with_clean_storage(() -> c.onmessage(ws, msg))
         end
     catch err
         if !(err isa WebSocketError)
@@ -1831,7 +1830,7 @@ function _finish_callbacks!(c::_MessageCallbacks)
     body = ws.closebody
     close(ws, body === nothing ? CloseFrameBody(1000, "") : body::CloseFrameBody)
     try
-        EventLoops._with_clean_storage(() -> c.onclose(ws))
+        TCP._with_clean_storage(() -> c.onclose(ws))
     catch err
         _log_handler_error(err, catch_backtrace(), ws.handshake_request, ws.stream)
     end

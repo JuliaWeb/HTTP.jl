@@ -6,7 +6,6 @@ using Reseau.TCP
 using Reseau.TLS
 using Reseau.HostResolvers
 using Reseau.IOPoll
-using Reseau: EventLoops
 
 @enumx _ServerState::UInt8 begin
     INITIAL = 0
@@ -83,7 +82,7 @@ function _abort_websocket!(w::_WebSocketCall, pool::Symbol)
     # Never wait for a blocked onmessage or run user code on the supervisor.
     # The call lock serializes onclose with the last message.
     (@atomic w.open) || return nothing
-    EventLoops._spawn_on_pool(EventLoops._resolve_threadpool(pool)) do
+    TCP._spawn_on_pool(TCP._resolve_threadpool(pool)) do
         _run!(w, _WS_ABORT, true, _NO_INPUT)
     end
     return nothing
@@ -160,7 +159,7 @@ mutable struct Server{F}
     lock::ReentrantLock
     listener::Union{Nothing,TCP.Listener,TLS.Listener}
     serve_task::Union{Nothing,Task}
-    control::Union{Nothing,EventLoops._Control}
+    control::Union{Nothing,TCP._Control}
     active_conns::Set{_ServerConn}
     bound_address::Union{Nothing,String}
     bound_port::Int
@@ -237,7 +236,7 @@ end
 # Several pipelined handlers can share a turn. Isolate their task-local
 # storage and capture the current request by value for the trim compiler.
 @inline _call_pipelined_handler(server, x) =
-    EventLoops._with_clean_storage(() -> _call_handler(server, x))
+    TCP._with_clean_storage(() -> _call_handler(server, x))
 
 # `juliac --trim` replaces `Base.invokelatest` with a method that only passes its
 # function on. Julia does not specialize such a method on an argument of type
@@ -738,7 +737,7 @@ function Base.close(server::Server; timeout::Union{Nothing,Real}=nothing)::Nothi
         IOPoll.NEVER
     else
         isfinite(timeout) && timeout >= 0 || throw(ArgumentError("close timeout must be finite and nonnegative"))
-        EventLoops._deadline_from_timeout_ns(EventLoops._drain_timeout_ns(timeout))
+        TCP._deadline_from_timeout_ns(TCP._drain_timeout_ns(timeout))
     end
     control = @lock server.lock begin
         server.control === nothing && return _set_server_state!(server, _ServerState.CLOSED)
@@ -748,7 +747,7 @@ function Base.close(server::Server; timeout::Union{Nothing,Real}=nothing)::Nothi
     # Reseau owns every accepted socket, including handshakes and connections
     # still in setup. Concurrent callers can only shorten the drain deadline.
     close(control.listener)
-    EventLoops._stop!(control, deadline)
+    TCP._stop!(control, deadline)
     wait(server)
     return nothing
 end
