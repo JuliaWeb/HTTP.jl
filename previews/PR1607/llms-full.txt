@@ -585,11 +585,14 @@ a response body this way when it is not already in memory, such as a
 
 ## Thread Pool and Concurrency
 
-HTTP.jl serves connections with per-thread event loops through Reseau (epoll on
-Linux, kqueue on macOS and FreeBSD; Windows uses one task per connection with
-the same handler rules). A handler is ordinary Julia code and may wait for a
-database, file I/O, or another service without stalling other connections. Each
-handler call runs with isolated task-local storage.
+HTTP.jl uses Reseau's event loops on Linux, macOS and FreeBSD. Windows uses
+one task per connection. A handler may wait for a database, file I/O, or
+another service without stalling other connections. Each handler call runs
+with isolated task-local storage, including pipelined requests.
+
+The deprecated `event_loop` keyword has no effect. Remove it from calls to
+`serve!` or `serve`. To keep using the default thread pool after removing
+`event_loop=true`, pass `threadpool=:default`.
 
 By default HTTP.jl runs its server tasks, including your handlers, on Julia's
 `:interactive` thread pool. That keeps the server answering requests, health
@@ -619,7 +622,7 @@ result = fetch(Threads.@spawn :default expensive_work())
 Keep the `Server` that `serve!` or `listen!` returns:
 
 - `HTTP.port(server)` returns the bound port, which is useful with port `0`.
-- `wait(server)` blocks until the server stops accepting connections.
+- `wait(server)` blocks until the listener closes and connection draining finishes.
 - `close(server)` stops accepting connections and waits for the requests in
   progress to finish. Use `close(server; timeout=5)` for a five-second grace
   period. The server closes any remaining connections when the period ends.
@@ -910,9 +913,9 @@ connection. `receive` returns a `String` for a text message and a
 block's value and closes the connection when the block ends.
 
 To serve WebSockets and ordinary HTTP routes from one server, upgrade requests
-by hand inside an `HTTP.listen!` handler; see `HTTP.WebSockets.upgrade`. For
-many connections that are mostly quiet, pass `onmessage` and `onclose` keywords
-instead of a `do` block so idle WebSockets hold no task:
+by hand inside an `HTTP.listen!` handler with `HTTP.WebSockets.upgrade`.
+The `onmessage` and `onclose` callbacks let idle WebSockets share the server's
+event loops on Linux, macOS and FreeBSD. Windows uses one task per connection.
 
 ```julia
 HTTP.listen!("127.0.0.1", 8080) do stream
@@ -921,6 +924,12 @@ HTTP.listen!("127.0.0.1", 8080) do stream
     )
 end
 ```
+
+The stream handler returns after the upgrade. For each WebSocket, the server
+calls `onmessage(ws, msg)` in order and `onclose(ws)` once after the last
+callback finishes. In this mode, use `onmessage` to read messages. Calling
+`receive(ws)` throws. Calling `close(ws)` stops delivery without waiting for
+the peer to reply.
 
 `HTTP.WebSockets.open` also accepts an `IO` that is already connected, such as a
 `TCPSocket` or a TLS stream, instead of a URL. Pass the request `target` and
@@ -2653,8 +2662,7 @@ Fields:
 An HTTP server, returned by `serve!` and `listen!`.
 `port` returns its port. `close(server)` stops accepting connections and
 waits for the requests in progress to finish, `forceclose` closes every
-connection at once, and `wait(server)` returns when the server stops accepting
-connections.
+connection at once, and `wait(server)` returns after shutdown and draining.
 
 By default server tasks, including handlers, run on Julia's `:interactive` thread pool.
 Start Julia with interactive threads (such as `--threads=1,4`), or pass
@@ -2688,7 +2696,7 @@ and after `startread` reading the stream reads the response body.
 
 ### `HTTP.listen!` — Function
 
-    listen!(server) -> Server
+    listen!(server; threadpool=server.threadpool) -> Server
 
 Start `server`, made with the `Server` constructor, in the background
 and return it.
@@ -2829,8 +2837,7 @@ content is sent.
 
     forceclose(server)
 
-Stop `server` at once: stop accepting connections and close every open
-connection, including those with requests in progress.
+Stop accepting and close every connection, including requests in progress.
 
 ### `HTTP.port` — Function
 
@@ -3379,8 +3386,8 @@ throws `WebSocketError`.
 Answer the handshake and return the `WebSocket` immediately. After the stream
 handler returns, the server calls `onmessage(ws, message)` for each message,
 one at a time and in order, and `onclose(ws)` once when the connection ends.
-No task belongs to the connection while it is idle, so this form suits many
-connections that are mostly quiet:
+On Linux, macOS and FreeBSD, idle connections share the server's event loops.
+Windows uses a task per connection.
 
 ```julia
 clients = Set{Any}()
@@ -3394,8 +3401,10 @@ HTTP.listen!("127.0.0.1", 8080) do stream
 end
 ```
 
-Any task may `send` on the returned `WebSocket`. `close(ws)` does not
-wait for the peer's answer in callback mode.
+Any task may `send` on the returned `WebSocket`. In callback mode,
+`onmessage` owns incoming messages. Calling `receive` throws an
+`ArgumentError`. Calling `close(ws)` stops delivery and returns without
+waiting for the peer's answer.
 
 ### `HTTP.WebSockets.isupgrade` — Function
 
