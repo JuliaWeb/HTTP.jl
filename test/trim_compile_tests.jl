@@ -67,7 +67,8 @@ function _run_trim_command(cmd::Cmd)
     exit_code = -1
     try
         proc = run(pipeline(ignorestatus(cmd), stdout = out, stderr = out))
-        exit_code = something(proc.exitcode, -1)
+        # A process terminated by a signal can have a zero exit code.
+        exit_code = proc.termsignal == 0 ? Int(proc.exitcode) : 128 + Int(proc.termsignal)
     finally
         close(out)
     end
@@ -104,17 +105,6 @@ function _trim_use_bundle()::Bool
     return get(ENV, "HTTP_TRIM_BUNDLE", "0") == "1"
 end
 
-# Reseau retains the server task bodies for serve! and listen! in trimmed
-# images. Only workloads that create their own tasks need the opt-in below.
-function _trim_creates_tasks(script_path::String)::Bool
-    source = join((line for line in eachsplit(read(script_path, String), '\n') if !startswith(strip(line), "#")), '\n')
-    return occursin("Task(", source) || occursin("Threads.@spawn", source)
-end
-
-function _trim_run_task_backed_executables()::Bool
-    return get(ENV, "HTTP_TRIM_RUN_TASK_EXECUTABLES", "0") == "1"
-end
-
 function _run_trim_case(project_path::String, script_file::String, output_name::String; run_executable = _run_trim_executable)
     script_path = joinpath(@__DIR__, script_file)
     @test isfile(script_path)
@@ -148,10 +138,6 @@ function _run_trim_case(project_path::String, script_file::String, output_name::
                 # a bodyless GET reaches the external peer. Keep verifier coverage.
                 println("[trim] run SKIP $(script_file): native networking requires Julia 1.13 or newer")
                 @test_skip VERSION >= v"1.13.0"
-                return nothing
-            end
-            if _trim_creates_tasks(script_path) && !_trim_run_task_backed_executables()
-                println("[trim] run SKIP $(script_file): running workloads with explicit tasks requires HTTP_TRIM_RUN_TASK_EXECUTABLES=1")
                 return nothing
             end
             run_cmd = `$(abspath(run_path))`

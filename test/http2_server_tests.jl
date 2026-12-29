@@ -2607,11 +2607,11 @@ end
         server = HT.Server(handler = identity, idle_timeout_ns = 60_000_000_000)
         idle_state = HT._H2SendWindowState(0, server.idle_timeout_ns)
         @atomic idle_state.idle_deadline_ns = Int64(1)
-        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, idle_state, UInt32(0), Int64(0))
+        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, idle_state, Int64(0))
         @test_throws Reseau.IOPoll.DeadlineExceededError readbytes!(conn, buf, 1)
         # An open stream gets the read timeout (none here) instead.
         states[UInt32(3)] = HT._H2ServerStreamState(UInt32(3))
-        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, idle_state, UInt32(0), Int64(0))
+        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, idle_state, Int64(0))
         @test readbytes!(conn, buf, 1) == 1
     finally
         HTTP.@try_ignore NC.close(client)
@@ -2635,10 +2635,19 @@ end
         states = Dict{UInt32, HT._H2ServerStreamState}(UInt32(1) => HT._H2ServerStreamState(UInt32(1)))
         # While a block is open, each CONTINUATION read gets the block's deadline
         # (here already passed), not a fresh 60 s read_header_timeout.
-        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, send_state, UInt32(1), Int64(1))
+        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, send_state, Int64(1))
         @test_throws Reseau.IOPoll.DeadlineExceededError readbytes!(conn, buf, 1)
-        # Outside a block, the open stream gets the read timeout (none here).
-        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, send_state, UInt32(0), Int64(1))
+        # Completing the last accepted stream must not clear an incomplete
+        # refused block's deadline, even with no idle timeout.
+        last = states[UInt32(1)]
+        last.stream_done = last.handler_finished = true
+        tracked = HT._ServerConn(conn, HT._ConnState.ACTIVE)
+        HT._maybe_cleanup_h2_server_state!(tracked, states_lock, states, last, send_state)
+        @test isempty(states)
+        @test_throws Reseau.IOPoll.DeadlineExceededError readbytes!(conn, buf, 1)
+        # A new stream outside the header block gets the usual read timeout.
+        states[UInt32(3)] = HT._H2ServerStreamState(UInt32(3))
+        HT._set_h2_frame_read_deadline!(server, conn, states_lock, states, send_state, Int64(0))
         @test readbytes!(conn, buf, 1) == 1
     finally
         HTTP.@try_ignore NC.close(client)
@@ -3124,7 +3133,16 @@ end
             _write_h2_server_request_headers!(conn, encoder, UInt32(3), address, "/b")
             # A third concurrent stream must be refused with RST_STREAM, and the
             # error code must be REFUSED_STREAM (0x7), not a normal response.
-            _write_h2_server_request_headers!(conn, encoder, UInt32(5), address, "/c")
+            fields = HT.HeaderField[
+                HT.HeaderField(":method", "GET", false),
+                HT.HeaderField(":scheme", "http", false),
+                HT.HeaderField(":authority", address, false),
+                HT.HeaderField(":path", "/c", false),
+                HT.HeaderField("x-refused", "shared", false),
+            ]
+            block = HT.encode_header_block(encoder, fields)
+            _write_frame_h2_server_raw!(conn, HT.HeadersFrame(UInt32(5), true, false, block[1:1]))
+            _write_frame_h2_server_raw!(conn, HT.ContinuationFrame(UInt32(5), true, block[2:end]))
             rst = _read_h2_server_frame_until!(conn, reader,
                 f -> f isa HT.RSTStreamFrame && (f::HT.RSTStreamFrame).stream_id == UInt32(5))
             @test (rst::HT.RSTStreamFrame).error_code == HT._H2_ERROR_REFUSED_STREAM
@@ -3140,7 +3158,7 @@ end
             put!(release, nothing)
             @test _drain_h2_server_responses!(conn, reader, decoder, Set([UInt32(1), UInt32(3)])) ==
                 Dict(UInt32(1) => "ok", UInt32(3) => "ok")
-            _write_h2_server_request_headers!(conn, encoder, UInt32(7), address, "/d")
+            _write_h2_server_request_headers!(conn, encoder, UInt32(7), address, "/d"; headers=[fields[end]])
             @test _drain_h2_server_responses!(conn, reader, decoder, Set([UInt32(7)])) ==
                 Dict(UInt32(7) => "ok")
         finally
@@ -3652,6 +3670,44 @@ end
     @test !isready(request_bodies)
     @test isready(stream_reads) && take!(stream_reads) isa HT.ProtocolError
     @test isempty(filter(record -> record.level >= Base.CoreLogging.Warn, logger.logs))
+end
+
+@testset "HTTP/2 shutdown does not wait for a refused stream's CONTINUATION" begin
+    entered, release = Base.Event(), Base.Event()
+    server = HT.serve!(0; max_concurrent_streams=1, read_header_timeout=30) do request
+        notify(entered)
+        wait(release)
+        HT.Response(200, "done")
+    end
+    address = HT.server_addr(server)
+    conn, reader = _open_raw_h2_server_conn(address)
+    try
+        _write_h2_server_request_headers!(conn, HT.Encoder(), UInt32(1), address, "/")
+        wait(entered)
+        tracked = only(HT._server_conns(server))
+        pd = NC._pfd(tracked.conn).pd
+        # An active stream has no read timeout. A pending header block does.
+        while (@atomic pd.rd_ns) != 0
+            yield()
+        end
+        _write_frame_h2_server_raw!(conn, HT.HeadersFrame(UInt32(3), true, false, UInt8[0x82]))
+        while (@atomic pd.rd_ns) == 0
+            yield()
+        end
+        closing = Threads.@spawn close(server)
+        goaway = _read_h2_server_frame_until!(conn, reader, f -> f isa HT.GoAwayFrame)
+        @test goaway.error_code == 0
+        notify(release)
+        head, _, _ = _read_h2_server_header_block!(conn, reader)
+        @test head.stream_id == UInt32(1)
+        @test String(_read_h2_server_data_frame!(conn, reader).data) == "done"
+        wait(closing)
+        @test isempty(HT._server_conns(server))
+    finally
+        notify(release)
+        close(conn)
+        HT.forceclose(server)
+    end
 end
 
 @testset "HTTP/2 drains buffered frames across turns without a new write" begin

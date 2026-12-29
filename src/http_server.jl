@@ -195,8 +195,7 @@ function Server(;
     # No check on `max_concurrent_streams`: a value <= 0 disables the HTTP/2
     # stream cap.
     backlog > 0 || throw(ArgumentError("backlog must be > 0"))
-    (threadpool === :interactive || threadpool === :default) ||
-        throw(ArgumentError("threadpool must be :interactive or :default, got :$threadpool"))
+    TCP._resolve_threadpool(threadpool)
     return Server{F}(
         String(network),
         String(address),
@@ -754,7 +753,7 @@ end
 
 @inline function _deadline_after(timeout_ns::Int64)::Int64
     timeout_ns <= 0 && return Int64(0)
-    return Int64(time_ns()) + timeout_ns
+    return TCP._deadline_from_timeout_ns(timeout_ns)
 end
 
 @inline function _server_write_deadline_ns(server::Server)::Int64

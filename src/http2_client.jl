@@ -1419,7 +1419,11 @@ function _start_h2_read_loop!(conn::H2Connection)
     lock(conn.state_lock)
     try
         conn.read_task !== nothing && return nothing
-        conn.read_task = Threads.@spawn _run_h2_read_loop!(conn)
+        # Keep the reader reachable in a trimmed client. It owns all response
+        # frames once the synchronous SETTINGS exchange finishes.
+        conn.read_task = TCP._spawn_on_pool(:default) do
+            _run_h2_read_loop!(conn)
+        end
     finally
         unlock(conn.state_lock)
     end
@@ -2119,7 +2123,9 @@ function _h2_roundtrip_incoming!(
             _mark_h2_send_closed!(conn, stream_state.stream_id)
             # Write the reset from its own task. `cancel!` can run on an HTTP/2
             # server's frame reader, which must not wait for this connection's writes.
-            Threads.@spawn @try_ignore _write_frame_h2_threadsafe!(conn, RSTStreamFrame(stream_state.stream_id, UInt32(0x8)))
+            TCP._spawn_on_pool(:default) do
+                @try_ignore _write_frame_h2_threadsafe!(conn, RSTStreamFrame(stream_state.stream_id, UInt32(0x8)))
+            end
             lock(conn.state_lock)
             try
                 notify(conn.window_condition; all=true)

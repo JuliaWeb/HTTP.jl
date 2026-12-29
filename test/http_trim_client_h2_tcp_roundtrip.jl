@@ -109,15 +109,7 @@ function run_http_trim_client_h2_tcp_roundtrip()::Nothing
         HTTP.@try_ignore tcp === nothing || close(tcp::Reseau.TCP.Conn)
         HTTP.@try_ignore conn === nothing || close(conn::HT.H2Connection)
         _HTTP_TRIM_H2_TCP_ROUNDTRIP_LISTENER[] = nothing
-        HTTP.@try_ignore listener === nothing || close(listener::Reseau.TCP.Listener)
-        HTTP.@try_ignore begin
-            if server_task !== nothing
-                wait(server_task)
-            end
-        end
-        yield()
-        GC.gc()
-        HTTP.@try_ignore Reseau.IOPoll.shutdown!()
+        trim_finish_server(listener, server_task)
     end
     return nothing
 end
@@ -128,4 +120,5 @@ function @main(args::Vector{String})::Cint
     return 0
 end
 
+Base.Experimental.entrypoint(_http_trim_h2_tcp_roundtrip_server_entry, ())
 Base.Experimental.entrypoint(main, (Vector{String},))

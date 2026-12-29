@@ -53,6 +53,12 @@ HTTP.listen!("127.0.0.1", 8080) do stream
 end
 ```
 
+The stream handler returns after the upgrade. For each WebSocket, the server
+calls `onmessage(ws, msg)` in order and `onclose(ws)` once after the last
+callback finishes. In this mode, use `onmessage` to read messages. Calling
+`receive(ws)` throws. Calling `close(ws)` stops delivery without waiting for
+the peer to reply.
+
 `HTTP.WebSockets.open` also accepts an `IO` that is already connected, such as a
 `TCPSocket` or a TLS stream, instead of a URL. Pass the request `target` and
 `host` as keywords. `open` never closes that `IO`:

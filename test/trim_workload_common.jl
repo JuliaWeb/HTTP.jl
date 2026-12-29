@@ -3,6 +3,20 @@ using Reseau
 
 const HT = HTTP
 
+# Each raw peer registers its task body as a JuliaC entry point. A failed
+# peer must fail the executable even if the client received a full response.
+function trim_finish_server(listener, server_task)
+    HTTP.@try_ignore listener === nothing || close(listener)
+    try
+        server_task === nothing || wait(server_task)
+    finally
+        yield()
+        GC.gc()
+        HTTP.@try_ignore Reseau.IOPoll.shutdown!()
+    end
+    return nothing
+end
+
 function trim_http_base_url(server; scheme::AbstractString = "http")::String
     return string(scheme, "://", HT.server_addr(server))
 end

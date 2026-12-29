@@ -1,3 +1,11 @@
+# Julia 1.10's AArch64 package images at -O0/-O1 can discard the status
+# of an exclusive store (stlxr wzr). This also affects lock operations
+# inlined into HTTP when Reseau itself was precompiled at -O2.
+if Sys.ARCH === :aarch64 && Base.VERSION < v"1.11-" &&
+        Base.JLOptions().opt_level < 2 && Base.JLOptions().use_pkgimages == 1
+    __precompile__(false)
+end
+
 """
     HTTP
 
@@ -102,8 +110,8 @@ module Exceptions
     Base.@deprecate_binding TimeoutError HTTP.TimeoutError false
 end
 
-if ccall(:jl_generating_output, Cint, ()) == 1
-    include("precompile.jl")
-end
+# @setup_workload gates execution. Keep the helpers available when loading
+# from source so the workload can also be exercised by the test suite.
+include("precompile.jl")
 
 end

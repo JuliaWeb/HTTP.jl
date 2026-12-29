@@ -2,7 +2,6 @@ mutable struct _H2ServerStreamState
     stream_id::UInt32
     lock::ReentrantLock
     condition::Threads.Condition
-    header_block::Vector{UInt8}
     decoded_headers::Union{Nothing,Vector{HeaderField}}
     trailers::Headers
     request::Union{Nothing,Request}
@@ -13,7 +12,6 @@ mutable struct _H2ServerStreamState
     received_body_bytes::Int64
     headers_complete::Bool
     stream_done::Bool
-    header_block_end_stream::Bool
     trailers_complete::Bool
     handler_started::Bool
     handler_finished::Bool
@@ -30,7 +28,6 @@ function _H2ServerStreamState(stream_id::UInt32, max_buffered_bytes::Int=_H2_DEF
         stream_id,
         lock,
         Threads.Condition(lock),
-        UInt8[],
         nothing,
         Headers(),
         nothing,
@@ -39,7 +36,6 @@ function _H2ServerStreamState(stream_id::UInt32, max_buffered_bytes::Int=_H2_DEF
         max_buffered_bytes,
         Int64(-1),
         Int64(0),
-        false,
         false,
         false,
         false,
@@ -70,6 +66,9 @@ mutable struct _H2SendWindowState
     # that arrive meanwhile, such as PING, do not extend it.
     const idle_timeout_ns::Int64
     @atomic idle_deadline_ns::Int64
+    # Header deadline on the current read, protected by states_lock. The last
+    # handler can finish while the reader awaits a refused stream's headers.
+    header_deadline_ns::Int64
     @atomic closed::Bool
     # Ends waits for send credit at the write deadline.
     const deadline_watch::_DeadlineWatch
@@ -90,18 +89,23 @@ function _H2SendWindowState(write_timeout_ns::Integer=0, idle_timeout_ns::Intege
         Int64(write_timeout_ns),
         Int64(idle_timeout_ns),
         Int64(0),
+        Int64(0),
         false,
         _DeadlineWatch(),
     )
 end
 
-# Starts the idle period of a connection that has no open streams. Callers hold
-# `states_lock`, as the read loop does when it sets its read deadline, so the
-# deadline set last matches the streams that are open.
+function _h2_idle_read_deadline(send_state::_H2SendWindowState)::Int64
+    idle = @atomic :acquire send_state.idle_deadline_ns
+    header = send_state.header_deadline_ns
+    return idle == 0 ? header : header == 0 ? idle : min(idle, header)
+end
+
+# The read loop and the last handler both hold states_lock when changing
+# deadlines. Going idle must not extend a pending header block's timeout.
 function _start_h2_idle_period_locked!(conn::Union{TCP.Conn,TLS.Conn}, send_state::_H2SendWindowState)::Nothing
-    deadline = _deadline_after(send_state.idle_timeout_ns)
-    @atomic :release send_state.idle_deadline_ns = deadline
-    @try_ignore _set_read_deadline!(conn, deadline)
+    @atomic :release send_state.idle_deadline_ns = _deadline_after(send_state.idle_timeout_ns)
+    @try_ignore _set_read_deadline!(conn, _h2_idle_read_deadline(send_state))
     return nothing
 end
 
@@ -228,7 +232,6 @@ end
 # handler run, before trailers split across CONTINUATION frames are decoded.
 # Returns `true` when the received body contradicts Content-Length.
 function _end_h2_server_stream_locked!(state::_H2ServerStreamState)::Bool
-    state.header_block_end_stream = false
     state.stream_done = true
     try
         _check_h2_server_body_end_locked(state)
@@ -860,26 +863,24 @@ end
 @inline _h2_header_block_timeout_ns(server::Server)::Int64 =
     server.read_header_timeout_ns > 0 ? server.read_header_timeout_ns : server.read_timeout_ns
 
-# While a header block is open (`continuation_stream` is set), every frame read
-# gets the block's own deadline, set when its HEADERS frame arrived, so a peer
-# that sends CONTINUATION frames slowly cannot keep the block open longer.
+# Every CONTINUATION shares the deadline set when its HEADERS frame arrived.
 function _set_h2_frame_read_deadline!(
     server::Server,
     conn::Union{TCP.Conn,TLS.Conn},
     states_lock::ReentrantLock,
     states::Dict{UInt32,_H2ServerStreamState},
     send_state::_H2SendWindowState,
-    continuation_stream::UInt32,
-    header_block_deadline_ns::Int64,
+    header_deadline_ns::Int64,
 )::Nothing
     lock(states_lock)
     try
-        deadline = if continuation_stream != UInt32(0)
-            header_block_deadline_ns
-        elseif !isempty(states)
-            _deadline_after(server.read_timeout_ns)
+        send_state.header_deadline_ns = header_deadline_ns
+        deadline = if isempty(states)
+            _h2_idle_read_deadline(send_state)
+        elseif header_deadline_ns != 0
+            header_deadline_ns
         else
-            @atomic :acquire send_state.idle_deadline_ns
+            _deadline_after(server.read_timeout_ns)
         end
         _set_read_deadline!(conn, deadline)
     finally
@@ -1584,6 +1585,17 @@ function _handle_h2_stream!(
     return nothing
 end
 
+# A connection can have only one unfinished header block. Keep the initial
+# HEADERS frame (including END_STREAM) and append to its owned fragment until
+# END_HEADERS, even for a stream refused at the concurrency limit.
+mutable struct _H2PendingHeaders
+    const head::HeadersFrame
+    const state::Union{Nothing,_H2ServerStreamState}
+    const refusal::UInt32
+    const deadline_ns::Int64
+    bytes::Int
+end
+
 # One HTTP/2 connection of a server: what the protocol needs to remember from one
 # frame to the next. One task at a time reads the connection's frames.
 mutable struct _H2Serving{S<:Server,C<:Union{TCP.Conn,TLS.Conn}}
@@ -1599,11 +1611,7 @@ mutable struct _H2Serving{S<:Server,C<:Union{TCP.Conn,TLS.Conn}}
     const states::Dict{UInt32,_H2ServerStreamState}
     opened::Bool
     reading_frame::Bool
-    continuation_stream::UInt32
-    # When the open header block must be complete (0: no limit).
-    header_block_deadline_ns::Int64
-    # Size of the header block being received; see `_h2_charge_header_block_frame`.
-    header_block_bytes::Int
+    pending_headers::Union{Nothing,_H2PendingHeaders}
     max_stream_id::UInt32
     peer_goaway_last_stream_id::UInt32
     # Number of streams the peer has reset with RST_STREAM or made the server
@@ -1625,7 +1633,7 @@ function _H2Serving(server::S, tracked::_ServerConn, conn::C, reader::_ConnReade
         server, tracked, conn, reader, decoder, control.write_lock, ReentrantLock(),
         _H2SendWindowState(server.write_timeout_ns, _h2_idle_timeout_ns(server)),
         control, Dict{UInt32,_H2ServerStreamState}(),
-        false, false, UInt32(0), Int64(0), 0, UInt32(0), typemax(UInt32), 0,
+        false, false, nothing, UInt32(0), typemax(UInt32), 0,
     )
 end
 
@@ -1773,47 +1781,48 @@ end
     return block_bytes
 end
 
-# Refuse a new HTTP/2 stream without allocating per-stream state or spawning a
-# handler. The header block is still decoded into the connection-wide HPACK
-# decoder so the connection does not desync; CONTINUATION frames belonging to
-# the refused stream are consumed inline using a throwaway buffer. Finally a
-# RST_STREAM(`error_code`) is sent for the refused stream id.
-function _h2_server_refuse_stream!(
-    server::Server,
-    conn::Union{TCP.Conn,TLS.Conn},
-    write_lock::ReentrantLock,
-    reader::IO,
-    decoder::Decoder,
-    hf::HeadersFrame,
-    max_header_block_bytes::Int,
-    error_code::UInt32,
+# Decode in wire order, including refused streams, to keep the shared HPACK
+# table synchronized. Only accepted streams can dispatch a handler.
+function _finish_h2_headers!(
+    s::_H2Serving, head::HeadersFrame, state::Union{Nothing,_H2ServerStreamState},
+    refusal::UInt32, rapid_reset_budget::Int,
 )::Nothing
-    block = copy(hf.header_block_fragment)
-    block_bytes = _h2_charge_header_block_frame(0, block, max_header_block_bytes)
-    end_headers = hf.end_headers
-    # The whole block must arrive within the request-header timeout.
-    deadline_ns = _deadline_after(_h2_header_block_timeout_ns(server))
-    while !end_headers
-        # The peer must complete the header block with CONTINUATION frames for
-        # this same stream before any other frame (RFC 9113 §6.10).
-        _set_read_deadline!(conn, deadline_ns)
-        frame = read_frame!(reader)
-        frame isa ContinuationFrame || throw(ProtocolError("expected CONTINUATION for stream $(hf.stream_id)"))
-        cf = frame::ContinuationFrame
-        cf.stream_id == hf.stream_id || throw(ProtocolError("expected CONTINUATION for stream $(hf.stream_id)"))
-        block_bytes = _h2_charge_header_block_frame(block_bytes, cf.header_block_fragment, max_header_block_bytes)
-        append!(block, cf.header_block_fragment)
-        end_headers = cf.end_headers
+    (; server, tracked, conn, write_lock, states_lock, states, send_state, conn_control) = s
+    decoded = decode_header_block(s.decoder, head.header_block_fragment)
+    if state === nothing
+        @try_ignore _write_frame_h2_server_threadsafe!(write_lock, conn, RSTStreamFrame(head.stream_id, refusal), _server_write_deadline_ns(server))
+        if refusal == _H2_ERROR_ENHANCE_YOUR_CALM && !(@atomic conn_control.goaway_sent)
+            _try_write_h2_goaway!(conn, write_lock, s.max_stream_id, refusal, _server_write_deadline_ns(server))
+            @atomic conn_control.goaway_sent = true
+            @atomic conn_control.shutdown_requested = true
+            @atomic conn_control.graceful_last_stream_id = s.max_stream_id
+        end
+        return nothing
     end
-    # Keep the shared HPACK decoder state consistent with the peer's encoder.
-    decode_header_block(decoder, block)
-    @try_ignore begin
-        _write_frame_h2_server_threadsafe!(
-            write_lock,
-            conn,
-            RSTStreamFrame(hf.stream_id, error_code),
-            _server_write_deadline_ns(server),
-        )
+    initial = false
+    stream_error = false
+    lock(state.lock)
+    try
+        initial = !state.headers_complete
+        if initial
+            state.decoded_headers = decoded
+            state.headers_complete = true
+        else
+            append!(state.trailers, _decode_h2_trailer_headers(decoded))
+            state.trailers_complete = true
+        end
+        head.end_stream && (stream_error = _end_h2_server_stream_locked!(state))
+        notify(state.condition)
+    finally
+        unlock(state.lock)
+    end
+    if stream_error
+        _fail_h2_server_stream!(server, tracked, conn, write_lock, states_lock, states, send_state, state, _H2_ERROR_PROTOCOL)
+    end
+    if stream_error || (initial && _dispatch_h2_stream!(s, state))
+        s.reset_stream_count = _note_h2_forced_reset!(
+            conn, write_lock, conn_control, s.reset_stream_count,
+            rapid_reset_budget, s.max_stream_id, _server_write_deadline_ns(server))
     end
     return nothing
 end
@@ -1847,7 +1856,9 @@ function _serve_h2_frames!(s::_H2Serving{S,C})::Bool where {S<:Server,C<:Union{T
                 _h2_server_has_active_streams(states_lock, states) || return false
             end
             if !s.reading_frame
-                _set_h2_frame_read_deadline!(server, conn, states_lock, states, send_state, s.continuation_stream, s.header_block_deadline_ns)
+                pending = s.pending_headers
+                _set_h2_frame_read_deadline!(server, conn, states_lock, states, send_state,
+                    pending === nothing ? Int64(0) : pending.deadline_ns)
                 s.reading_frame = true
             end
             frame = try
@@ -1863,7 +1874,7 @@ function _serve_h2_frames!(s::_H2Serving{S,C})::Bool where {S<:Server,C<:Union{T
                 rethrow(err)
             end
             s.reading_frame = false
-            _handle_h2_frame!(s, conn, frame)
+            _handle_h2_frame!(s, frame)
         end
         # More frames may already be in the reader, invisible to the OS poller.
         TCP._request_turn!(conn)
@@ -1962,18 +1973,24 @@ function _end_h2_conn!(s::_H2Serving, close_kind, goaway_code::UInt32)::Nothing
     return nothing
 end
 
-function _handle_h2_frame!(s::_H2Serving{S,C}, conn::C, frame::AbstractFrame)::Nothing where {S<:Server,C<:Union{TCP.Conn,TLS.Conn}}
-    (; server, tracked, reader, decoder, write_lock, states_lock, send_state, conn_control, states) = s
+function _handle_h2_frame!(s::_H2Serving, frame::AbstractFrame)::Nothing
+    (; server, tracked, conn, write_lock, states_lock, send_state, conn_control, states) = s
     max_header_block_bytes = _h2_max_header_block_bytes(server)
     max_concurrent_streams = server.max_concurrent_streams
     # Once the peer resets more than this many streams, treat the connection as
     # abusive: send GOAWAY(ENHANCE_YOUR_CALM) and stop accepting new streams.
     rapid_reset_budget = max_concurrent_streams > 0 ?
         max_concurrent_streams + _H2_RAPID_RESET_ALLOWANCE : 0
-    if s.continuation_stream != UInt32(0)
-        if !(frame isa ContinuationFrame && (frame::ContinuationFrame).stream_id == s.continuation_stream)
-            throw(ProtocolError("expected CONTINUATION for stream $(s.continuation_stream)"))
-        end
+    pending = s.pending_headers
+    if pending !== nothing
+        id = pending.head.stream_id
+        frame isa ContinuationFrame && frame.stream_id == id ||
+            throw(ProtocolError("expected CONTINUATION for stream $id"))
+        pending.bytes = _h2_charge_header_block_frame(pending.bytes, frame.header_block_fragment, max_header_block_bytes)
+        append!(pending.head.header_block_fragment, frame.header_block_fragment)
+        frame.end_headers || return nothing
+        s.pending_headers = nothing
+        return _finish_h2_headers!(s, pending.head, pending.state, pending.refusal, rapid_reset_budget)
     elseif frame isa ContinuationFrame
         throw(ProtocolError("unexpected CONTINUATION frame"))
     end
@@ -2069,8 +2086,7 @@ function _handle_h2_frame!(s::_H2Serving{S,C}, conn::C, frame::AbstractFrame)::N
         # must pass the stream-id monotonicity check and the
         # concurrent-stream / Rapid-Reset limits before any state is
         # allocated or any handler is dispatched.
-        refuse_stream = false
-        refuse_enhance_calm = false
+        refusal = UInt32(0)
         lock(states_lock)
         state = try
             (@atomic :acquire send_state.closed) && throw(IOPoll.NetClosingError())
@@ -2095,11 +2111,10 @@ function _handle_h2_frame!(s::_H2Serving{S,C}, conn::C, frame::AbstractFrame)::N
                 s.max_stream_id = hf.stream_id
                 goaway_refused || (@atomic :release conn_control.graceful_last_stream_id = s.max_stream_id)
                 if goaway_refused || decision == _H2_NEW_STREAM_REFUSED
-                    refuse_stream = true
+                    refusal = _H2_ERROR_REFUSED_STREAM
                     nothing
                 elseif decision == _H2_NEW_STREAM_ENHANCE_CALM
-                    refuse_stream = true
-                    refuse_enhance_calm = true
+                    refusal = _H2_ERROR_ENHANCE_YOUR_CALM
                     nothing
                 else
                     created = _H2ServerStreamState(hf.stream_id, _h2_buffered_bytes(server.http2_settings))
@@ -2111,131 +2126,19 @@ function _handle_h2_frame!(s::_H2Serving{S,C}, conn::C, frame::AbstractFrame)::N
         finally
             unlock(states_lock)
         end
-        if refuse_stream
-            # Decode the header block to keep the connection-wide HPACK
-            # decoder in sync, but allocate no per-stream state and spawn
-            # no handler. Multi-frame header blocks are accumulated in a
-            # throwaway buffer that is discarded once END_HEADERS arrives.
-            _h2_server_refuse_stream!(
-                server, conn, write_lock, reader, decoder,
-                hf, max_header_block_bytes,
-                refuse_enhance_calm ? _H2_ERROR_ENHANCE_YOUR_CALM : _H2_ERROR_REFUSED_STREAM,
-            )
-            if refuse_enhance_calm && !(@atomic :acquire conn_control.goaway_sent)
-                @try_ignore begin
-                    _write_frame_h2_server_threadsafe!(
-                        write_lock,
-                        conn,
-                        GoAwayFrame(s.max_stream_id, _H2_ERROR_ENHANCE_YOUR_CALM, UInt8[]),
-                        _server_write_deadline_ns(server),
-                    )
+        if state !== nothing
+            @lock state.lock begin
+                if state.headers_complete
+                    (state.stream_done || state.trailers_complete) && throw(ProtocolError("unexpected additional HTTP/2 HEADERS on request stream"))
+                    hf.end_stream || throw(ProtocolError("HTTP/2 request trailers must end the stream"))
                 end
-                @atomic :release conn_control.goaway_sent = true
-                @atomic :release conn_control.shutdown_requested = true
-                @atomic :release conn_control.graceful_last_stream_id = s.max_stream_id
             end
-            return nothing
+            _update_h2_server_conn_state!(tracked, states_lock, states)
         end
-        stream_error = false
-        lock(state.lock)
-        try
-            initial_headers = !state.headers_complete
-            if !initial_headers
-                state.stream_done && throw(ProtocolError("unexpected additional HTTP/2 HEADERS on request stream"))
-                state.trailers_complete && throw(ProtocolError("unexpected additional HTTP/2 HEADERS on request stream"))
-                hf.end_stream || throw(ProtocolError("HTTP/2 request trailers must end the stream"))
-            end
-            s.header_block_bytes = _h2_charge_header_block_frame(0, hf.header_block_fragment, max_header_block_bytes)
-            append!(state.header_block, hf.header_block_fragment)
-            hf.end_stream && (state.header_block_end_stream = true)
-            if hf.end_headers
-                decoded = decode_header_block(decoder, state.header_block)
-                empty!(state.header_block)
-                if initial_headers
-                    state.decoded_headers = decoded
-                    state.headers_complete = true
-                else
-                    # One pass in wire order: a peer picks how many
-                    # trailer fields arrive, so no per-name rescans.
-                    append!(state.trailers, _decode_h2_trailer_headers(decoded))
-                    state.trailers_complete = true
-                end
-                state.header_block_end_stream && (stream_error = _end_h2_server_stream_locked!(state))
-            end
-            if !hf.end_headers
-                s.continuation_stream = hf.stream_id
-                s.header_block_deadline_ns = _deadline_after(_h2_header_block_timeout_ns(server))
-            end
-            notify(state.condition)
-        finally
-            unlock(state.lock)
-        end
-        _update_h2_server_conn_state!(tracked, states_lock, states)
-        if stream_error
-            _fail_h2_server_stream!(server, tracked, conn, write_lock, states_lock, states, send_state, state, _H2_ERROR_PROTOCOL)
-            s.reset_stream_count = _note_h2_forced_reset!(
-                conn, write_lock, conn_control, s.reset_stream_count,
-                rapid_reset_budget, s.max_stream_id, _server_write_deadline_ns(server))
-            return nothing
-        end
-        if hf.end_headers
-            s.continuation_stream = UInt32(0)
-            if !state.trailers_complete && _dispatch_h2_stream!(s, state)
-                s.reset_stream_count = _note_h2_forced_reset!(
-                    conn, write_lock, conn_control, s.reset_stream_count,
-                    rapid_reset_budget, s.max_stream_id, _server_write_deadline_ns(server))
-            end
-        end
-        return nothing
-    end
-    if frame isa ContinuationFrame
-        cf = frame::ContinuationFrame
-        cf.stream_id == UInt32(0) && throw(ProtocolError("CONTINUATION stream id must be non-zero"))
-        lock(states_lock)
-        state = try
-            get(() -> throw(ProtocolError("CONTINUATION received for unknown stream")), states, cf.stream_id)
-        finally
-            unlock(states_lock)
-        end
-        stream_error = false
-        lock(state.lock)
-        try
-            initial_headers = !state.headers_complete
-            s.header_block_bytes = _h2_charge_header_block_frame(s.header_block_bytes, cf.header_block_fragment, max_header_block_bytes)
-            append!(state.header_block, cf.header_block_fragment)
-            if cf.end_headers
-                decoded = decode_header_block(decoder, state.header_block)
-                empty!(state.header_block)
-                if initial_headers
-                    state.decoded_headers = decoded
-                    state.headers_complete = true
-                else
-                    # One pass in wire order: a peer picks how many
-                    # trailer fields arrive, so no per-name rescans.
-                    append!(state.trailers, _decode_h2_trailer_headers(decoded))
-                    state.trailers_complete = true
-                end
-                state.header_block_end_stream && (stream_error = _end_h2_server_stream_locked!(state))
-                s.continuation_stream = UInt32(0)
-            else
-                s.continuation_stream = cf.stream_id
-            end
-            notify(state.condition)
-        finally
-            unlock(state.lock)
-        end
-        if stream_error
-            _fail_h2_server_stream!(server, tracked, conn, write_lock, states_lock, states, send_state, state, _H2_ERROR_PROTOCOL)
-            s.reset_stream_count = _note_h2_forced_reset!(
-                conn, write_lock, conn_control, s.reset_stream_count,
-                rapid_reset_budget, s.max_stream_id, _server_write_deadline_ns(server))
-            return nothing
-        end
-        if cf.end_headers && !state.trailers_complete && _dispatch_h2_stream!(s, state)
-            s.reset_stream_count = _note_h2_forced_reset!(
-                conn, write_lock, conn_control, s.reset_stream_count,
-                rapid_reset_budget, s.max_stream_id, _server_write_deadline_ns(server))
-        end
+        bytes = _h2_charge_header_block_frame(0, hf.header_block_fragment, max_header_block_bytes)
+        hf.end_headers && return _finish_h2_headers!(s, hf, state, refusal, rapid_reset_budget)
+        deadline = _deadline_after(_h2_header_block_timeout_ns(server))
+        s.pending_headers = _H2PendingHeaders(hf, state, refusal, deadline, bytes)
         return nothing
     end
     if frame isa DataFrame

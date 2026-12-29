@@ -132,6 +132,11 @@ end
         @test !arrived("") && !arrived("a\r\n") && !arrived("a\n\n") && !arrived("a\r\n\r") && !arrived("\r\n\r\n", 2)
     end
 
+    @testset "large timeouts do not overflow to expired deadlines" begin
+        @test HTTP._deadline_after(typemax(Int64)) == typemax(Int64)
+        @test HTTP._deadline_after(Int64(0)) == 0
+    end
+
     for tls in (false, true)
         @testset "HTTP/1 and handover, tls=$tls" begin
             withserver(handler; tls) do s
@@ -231,6 +236,8 @@ end
         @testset "deadlines and limits, tls=$tls" begin
             withserver(handler; tls, max_header_bytes=48, max_body_bytes=1) do s
                 @test startswith(exchange(s, GET * "X: $(repeat("a", 100))\r\n\r\n"), "HTTP/1.1 431")
+                @test startswith(exchange(s, GET * "X: $(repeat("a", 100))"), "HTTP/1.1 431")
+                @test startswith(exchange(s, GET * "X: bad\n"), "HTTP/1.1 400")
                 @test startswith(exchange(s, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok"), "HTTP/1.1 413")
             end
             # The header timeout covers a TLS handshake too, so it cannot be tiny.
@@ -353,6 +360,8 @@ end
             s = HTTP.listen!(listener(tls)) do stream
                 put!(sockets, WS.upgrade(stream; onmessage, onclose=ws -> put!(closed, ws)))
             end
+            # Surface an accept task failure to anyone waiting for an upgrade.
+            bind(sockets, s.serve_task)
             try
                 # In order, whatever the callback does, and any size.
                 open_ws(s) do ws
@@ -381,16 +390,19 @@ end
                     take!(sockets); take!(closed)
                 end
                 # Quiet clients hear that the server closes.
-                statuses = Channel{Int}(5)
                 clients = [Threads.@spawn(open_ws(s) do ws
-                    put!(statuses, try WS.receive(ws); 0 catch e; e.message.code end)
+                    try
+                        WS.receive(ws)
+                        return 0
+                    catch err
+                        err isa WS.WebSocketError || rethrow()
+                        return err.message.code
+                    end
                 end) for _ in 1:5]
-                foreach(_ -> take!(sockets), 1:5)
-                closing = Threads.@spawn close(s)
-                wait(closing)
+                foreach(_ -> take!(sockets), clients)
+                close(s)
                 @test isempty(HTTP._server_conns(s))
-                @test [take!(statuses) for _ in 1:5] == fill(1001, 5)
-                foreach(wait, clients)
+                @test fetch.(clients) == fill(1001, 5)
                 @test length([take!(closed) for _ in 1:5]) == 5
             finally
                 HTTP.forceclose(s)
@@ -670,6 +682,38 @@ end
                 close(client)
                 HTTP.forceclose(s)
             end
+        end
+    end
+
+    @testset "callback close stops queued messages and preserves the close code" begin
+        WS = HTTP.WebSockets
+        seen, closed = Channel{String}(3), Channel{Any}(2)
+        onmessage = function (ws, msg)
+            put!(seen, msg)
+            throw(WS.WebSocketError(WS.CloseFrameBody(1008, "declined")))
+        end
+        s = HTTP.listen!(0) do stream
+            WS.upgrade(stream; onmessage, onclose=ws -> put!(closed, ws))
+        end
+        try
+            WS.open(replace(url(s), "http" => "ws")) do ws
+                frames = UInt8[]
+                for msg in ("first", "second")
+                    frame = WS.WsFrame(opcode=UInt8(WS.WsOpcode.TEXT), payload=Vector{UInt8}(msg),
+                        fin=true, masked=true, masking_key=(0x01, 0x02, 0x03, 0x04))
+                    append!(frames, WS.ws_encode_frame(frame))
+                end
+                write(ws.stream, frames)
+                err = try WS.receive(ws) catch ex; ex end
+                @test err isa WS.WebSocketError && err.message.code == 1008
+            end
+            server_side = take!(closed)
+            @test_throws ArgumentError WS.receive(server_side)
+            @test take!(seen) == "first"
+            @test !isready(seen)
+            @test !isready(closed)
+        finally
+            HTTP.forceclose(s)
         end
     end
 

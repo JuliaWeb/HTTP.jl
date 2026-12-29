@@ -174,8 +174,8 @@ mutable struct WebSocket{S,C}
     maxfragmentation::Int
     readchannel::Channel{Union{String,Vector{UInt8}}}
     readtask::Union{Nothing,Task}
-    readclosed::Bool
-    writeclosed::Bool
+    @atomic readclosed::Bool
+    @atomic writeclosed::Bool
     # Notified, under its lock, after `readclosed` is set; `close` waits on it
     # for the peer's answer to a close frame.
     readclosed_cond::Threads.Condition
@@ -194,6 +194,7 @@ mutable struct WebSocket{S,C}
     read_idle_timeout_ns::Int64
     # Messages go to a callback (`onmessage`), so no task waits in `receive`.
     callbacks::Bool
+    @atomic stop_delivery::Bool
     # Bytes of received messages queued in `readchannel` and not yet taken by
     # `receive`; see `_enqueue_message!`.
     @atomic queued_bytes::Int
@@ -237,6 +238,7 @@ function WebSocket(
         nothing,
         Int64(read_idle_timeout_ns),
         false,
+        false,
         0,
     )
     return ws
@@ -278,7 +280,7 @@ _to_bytes(x::AbstractString) = codeunits(String(x))
 _to_bytes(x) = codeunits(string(x))
 
 function isclosed(ws::WebSocket)::Bool
-    return ws.readclosed && ws.writeclosed
+    return (@atomic ws.readclosed) && (@atomic ws.writeclosed)
 end
 
 """
@@ -313,7 +315,7 @@ end
 
 function _queue_close!(ws::WebSocket, body::CloseFrameBody)::Nothing
     ws.closebody = body
-    ws.readclosed = true
+    @atomic ws.readclosed = true
     if isopen(ws.readchannel)
         close(ws.readchannel, WebSocketError(body))
     end
@@ -340,7 +342,7 @@ function _wait_read_closed!(ws::WebSocket, deadline_ns::Int64)::Nothing
     watch = nothing
     lock(cond)
     try
-        while !ws.readclosed && Int64(time_ns()) < deadline_ns
+        while !(@atomic ws.readclosed) && Int64(time_ns()) < deadline_ns
             watch === nothing && (watch = _DeadlineWatch())
             _wait_until!(watch::_DeadlineWatch, cond, deadline_ns)
         end
@@ -460,7 +462,7 @@ function _process_incoming_frame!(ws::WebSocket, frame::WsFrame)::Nothing
         else
             CloseFrameBody(1005, "")
         end
-        ws.writeclosed = true
+        @atomic ws.writeclosed = true
         _queue_close!(ws, close_body)
         return nothing
     end
@@ -584,23 +586,23 @@ function _ws_read_loop!(ws::WebSocket, buffer_bytes::Int=DEFAULT_READ_BUFFER_BYT
             # `_process_incoming_data!`). The blocking read above runs
             # outside the lock, so concurrent senders cannot deadlock the reader.
             _process_incoming_data!(ws, on_frame, buf, n)
-            ws.readclosed && break
+            (@atomic ws.readclosed) && break
         end
-        if !ws.readclosed
+        if !(@atomic ws.readclosed)
             _queue_close!(ws, CloseFrameBody(1006, ""))
         end
     catch err
         close_body = _read_error_close_body(err)
-        if !ws.readclosed
+        if !(@atomic ws.readclosed)
             _queue_close!(ws, close_body)
         end
-        if !ws.writeclosed && close_body.code != 1006
+        if !(@atomic ws.writeclosed) && close_body.code != 1006
             @try_ignore begin
                 close(ws, close_body)
             end
         end
     finally
-        if ws.readclosed && ws.writeclosed
+        if isclosed(ws)
             @try_ignore begin
                 ws.close_transport!()
             end
@@ -676,7 +678,7 @@ returned value is the total payload bytes sent.
 """
 function send(ws::WebSocket, x)
     @lock ws.sendlock begin
-        ws.writeclosed && throw(WebSocketError(CloseFrameBody(1006, "websocket is closed")))
+        (@atomic ws.writeclosed) && throw(WebSocketError(CloseFrameBody(1006, "websocket is closed")))
         pmce = ws.codec.pmce
         if !isbinary(x) && !istext(x)
             # An iterable of chunks. With permessage-deflate the whole logical
@@ -737,7 +739,7 @@ Send a WebSocket ping control frame with optional payload bytes.
 """
 function ping(ws::WebSocket, data=UInt8[])
     @lock ws.sendlock begin
-        ws.writeclosed && throw(WebSocketError(CloseFrameBody(1006, "websocket is closed")))
+        (@atomic ws.writeclosed) && throw(WebSocketError(CloseFrameBody(1006, "websocket is closed")))
         ws_send_ping!(ws.codec, _to_bytes(data))
         _flush_ws_output_locked!(ws)
     end
@@ -751,7 +753,7 @@ Send a WebSocket pong control frame with optional payload bytes.
 """
 function pong(ws::WebSocket, data=UInt8[])
     @lock ws.sendlock begin
-        ws.writeclosed && throw(WebSocketError(CloseFrameBody(1006, "websocket is closed")))
+        (@atomic ws.writeclosed) && throw(WebSocketError(CloseFrameBody(1006, "websocket is closed")))
         ws_send_pong!(ws.codec, _to_bytes(data))
         _flush_ws_output_locked!(ws)
     end
@@ -767,7 +769,8 @@ Text messages are returned as `String`; binary messages are returned as
 `Vector{UInt8}`. Throws `WebSocketError` once the connection has closed.
 """
 function receive(ws::WebSocket)
-    if ws.readclosed || !isopen(ws.readchannel)
+    ws.callbacks && throw(ArgumentError("WebSocket messages are delivered to onmessage"))
+    if (@atomic ws.readclosed) || !isopen(ws.readchannel)
         if isready(ws.readchannel)
             return _take_message!(ws)
         end
@@ -817,8 +820,10 @@ function close(ws::WebSocket, body::Union{Nothing,CloseFrameBody}=nothing)
     # sent, and there is no close to answer: the connection just closes.
     abnormal = body !== nothing && body.code == 1006
     @lock ws.closelock begin
-        if !ws.writeclosed
-            ws.writeclosed = true
+        # Only the first local close starts the wait for the peer's answer.
+        ws.callbacks && (@atomic ws.stop_delivery = true)
+        if !(@atomic ws.writeclosed)
+            @atomic ws.writeclosed = true
             if body === nothing
                 @try_ignore begin
                     @lock ws.sendlock begin
@@ -837,18 +842,24 @@ function close(ws::WebSocket, body::Union{Nothing,CloseFrameBody}=nothing)
                     end
                 end
             end
+        elseif ws.callbacks && !(@atomic ws.readclosed) && !abnormal
+            return nothing
         end
     end
-    if !ws.readclosed
+    if !(@atomic ws.readclosed)
         # The server event loop reads the peer's answer and closes the
         # connection; waiting here inside `onmessage` would stall that turn.
         if ws.callbacks && !abnormal
-            _ws_arm_read_deadline!(ws.stream, Int64(time_ns()) + _WS_CLOSE_WAIT_NS)
-            return nothing
+            try
+                _ws_arm_read_deadline!(ws.stream, Int64(time_ns()) + _WS_CLOSE_WAIT_NS)
+                return nothing
+            catch err
+                err isa Union{IOPoll.NetClosingError,TLS.TLSError} || rethrow()
+            end
+        elseif !abnormal
+            _wait_read_closed!(ws, Int64(time_ns()) + _WS_CLOSE_WAIT_NS)
         end
-        # Give the peer time to answer the close frame, if one was sent.
-        abnormal || _wait_read_closed!(ws, Int64(time_ns()) + _WS_CLOSE_WAIT_NS)
-        ws.readclosed = true
+        @atomic ws.readclosed = true
         _notify_read_closed!(ws)
     end
     @try_ignore begin
@@ -1716,8 +1727,10 @@ HTTP.listen!("127.0.0.1", 8080) do stream
 end
 ```
 
-Any task may [`send`](@ref) on the returned `WebSocket`. `close(ws)` does not
-wait for the peer's answer in callback mode.
+Any task may [`send`](@ref) on the returned `WebSocket`. In callback mode,
+`onmessage` owns incoming messages. Calling [`receive`](@ref) throws an
+`ArgumentError`. Calling `close(ws)` stops delivery and returns without
+waiting for the peer's answer.
 """
 function upgrade(f::Function, stream::Stream; kwargs...)
     ws = _accept_websocket!(stream; kwargs...)
@@ -1765,7 +1778,7 @@ function (::_RunCallbacks{C})(w::_WebSocketCall) where {C}
     c = w.callbacks::C
     try
         if w.step == _WS_ABORT
-            c.ws.readclosed || _queue_close!(c.ws, CloseFrameBody(1006, ""))
+            (@atomic c.ws.readclosed) || _queue_close!(c.ws, CloseFrameBody(1006, ""))
         elseif w.step == _WS_TURN
             _loop_turn!(c, w.closing, w.buf) && return nothing
         else
@@ -1784,7 +1797,7 @@ end
 function _loop_turn!(c::_MessageCallbacks, closing::Bool, buf::Vector{UInt8})::Bool
     ws = c.ws
     # The peer answers with a close frame of its own, which ends the connection.
-    closing && !ws.writeclosed && close(ws, CloseFrameBody(1001, "server is closing"))
+    closing && !(@atomic ws.writeclosed) && close(ws, CloseFrameBody(1001, "server is closing"))
     n = try
         _conn_tryread!(ws.stream, buf)
     catch err
@@ -1805,24 +1818,29 @@ end
 
 function _receive_failed!(c::_MessageCallbacks, err)::Bool
     body = _read_error_close_body(err)
-    c.ws.readclosed || _queue_close!(c.ws, body)
+    (@atomic c.ws.readclosed) || _queue_close!(c.ws, body)
     return _deliver_messages!(c)
 end
 
 function _deliver_messages!(c::_MessageCallbacks)::Bool
     ws = c.ws
-    try
-        while isready(ws.readchannel)
-            msg = _take_message!(ws)
+    # A peer's close frame can follow valid messages in the same read. Deliver
+    # those messages, but stop if the application initiates a close.
+    while isready(ws.readchannel)
+        msg = _take_message!(ws)
+        (@atomic ws.stop_delivery) && continue
+        try
             TCP._with_clean_storage(() -> c.onmessage(ws, msg))
-        end
-    catch err
-        if !(err isa WebSocketError)
-            _log_handler_error(err, catch_backtrace(), ws.handshake_request, ws.stream)
-            close(ws, CloseFrameBody(1011, "unexpected server websocket error"))
+        catch err
+            if err isa WebSocketError
+                close(ws, err.message)
+            else
+                _log_handler_error(err, catch_backtrace(), ws.handshake_request, ws.stream)
+                close(ws, CloseFrameBody(1011, "unexpected server websocket error"))
+            end
         end
     end
-    return !ws.readclosed
+    return !(@atomic ws.readclosed)
 end
 
 function _finish_callbacks!(c::_MessageCallbacks)

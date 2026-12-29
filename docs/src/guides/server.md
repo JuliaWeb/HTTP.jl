@@ -120,11 +120,14 @@ a response body this way when it is not already in memory, such as a
 
 ## Thread Pool and Concurrency
 
-HTTP.jl serves connections with per-thread event loops through Reseau (epoll on
-Linux, kqueue on macOS and FreeBSD; Windows uses one task per connection with
-the same handler rules). A handler is ordinary Julia code and may wait for a
-database, file I/O, or another service without stalling other connections. Each
-handler call runs with isolated task-local storage.
+HTTP.jl uses Reseau's event loops on Linux, macOS and FreeBSD. Windows uses
+one task per connection. A handler may wait for a database, file I/O, or
+another service without stalling other connections. Each handler call runs
+with isolated task-local storage, including pipelined requests.
+
+The deprecated `event_loop` keyword has no effect. Remove it from calls to
+`serve!` or `serve`. To keep using the default thread pool after removing
+`event_loop=true`, pass `threadpool=:default`.
 
 By default HTTP.jl runs its server tasks, including your handlers, on Julia's
 `:interactive` thread pool. That keeps the server answering requests, health
@@ -154,7 +157,7 @@ result = fetch(Threads.@spawn :default expensive_work())
 Keep the `Server` that `serve!` or `listen!` returns:
 
 - `HTTP.port(server)` returns the bound port, which is useful with port `0`.
-- `wait(server)` blocks until the server stops accepting connections.
+- `wait(server)` blocks until the listener closes and connection draining finishes.
 - `close(server)` stops accepting connections and waits for the requests in
   progress to finish. Use `close(server; timeout=5)` for a five-second grace
   period. The server closes any remaining connections when the period ends.

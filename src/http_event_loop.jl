@@ -12,6 +12,8 @@ mutable struct _LoopConn{S<:Server,C<:Union{TCP.Conn,TLS.Conn}}
     after_reply::Bool
     # The start of a request whose head has not arrived in full.
     input::Vector{UInt8}
+    line_start::Int
+    request_line_bytes::Int
     @atomic h2::Union{Nothing,_H2Serving{S,C}}
 end
 
@@ -73,7 +75,7 @@ end
 
 function _loop_conn(server::S, conn::C) where {S<:Server,C<:Union{TCP.Conn,TLS.Conn}}
     tracked = _ServerConn(conn)
-    c = _LoopConn{S,C}(server, tracked, false, _NO_INPUT, nothing)
+    c = _LoopConn{S,C}(server, tracked, false, _NO_INPUT, 1, 0, nothing)
     if conn isa TLS.Conn && TLS.connection_state(conn).alpn_protocol == "h2"
         @atomic c.h2 = _H2Serving(server, tracked, conn, _ConnReader(conn))
     end
@@ -110,6 +112,10 @@ function _loop_turn!(server::Server, conn::C, c::_LoopConn, buf::Vector{UInt8}):
         websocket = @atomic c.tracked.websocket
         keep = websocket === nothing ? _loop_h1_turn!(server, conn, c, buf) : _run!(websocket, _WS_TURN, _server_shutting_down(server), buf)
     catch err
+        if err isa ProtocolError && err.code == _PROTOCOL_ERROR_HEADERS_TOO_LARGE
+            _try_write_server_error!(conn, nothing, 431)
+            return nothing
+        end
         action = _classify_server_conn_error(err::Exception)
         action == _SERVER_CONN_ERR_RETHROW && rethrow()
         # Between requests, an idle client gets no error response.
@@ -186,23 +192,40 @@ end
 function _awaits_head(server::Server, c::_LoopConn, n::Int)::Bool
     input = c.input
     stop = length(input)
-    stop > server.max_header_bytes && return false
     if !c.after_reply && server.allow_h2c && c.tracked.conn isa TCP.Conn
         # The HTTP/2 preface contains an empty line before its end.
         k = min(stop, length(_H2_PREFACE))
         _preface_matches(input, k) && return k < length(_H2_PREFACE)
+        # A prefix that just diverged may already contain a complete HTTP/1 head.
+        prev = stop - n
+        0 < prev < length(_H2_PREFACE) && _preface_matches(input, prev) && (n = stop)
     end
+    # Keep incomplete lines on the loop. Passing them to the blocking parser
+    # would leave shutdown waiting for the peer to finish the line.
     new = stop - n + 1
-    _head_arrived(input, max(1, new - 3), stop) && return false
-    # Scan only newly arrived bytes on fragmented heads.
-    line_end = findnext(==(0x0a), input, new)
-    line_end === nothing && return true
-    new > 1 && findprev(==(0x0a), input, new-1) !== nothing && return true
-    line_end > 1 && input[line_end-1] == 0x0d || return false
-    try
-        _parse_request_line(String(input[1:line_end-2]))
-    catch
-        return false
+    if new == 1
+        c.line_start = 1
+        c.request_line_bytes = 0
+    end
+    for i in new:stop
+        input[i] == 0x0a || continue
+        i > c.line_start && input[i-1] == 0x0d || return false
+        i - c.line_start + 1 > _HTTP1_DEFAULT_MAX_LINE_BYTES && return false
+        i == c.line_start + 1 && return false
+        if c.line_start == 1
+            try
+                _parse_request_line(String(input[1:i-2]))
+            catch
+                return false
+            end
+            c.request_line_bytes = i
+        end
+        c.line_start = i + 1
+    end
+    stop - c.line_start + 1 > _HTTP1_DEFAULT_MAX_LINE_BYTES && return false
+    # As in _read_headers, the request line is outside the header budget.
+    if c.request_line_bytes > 0 && stop - c.request_line_bytes > server.max_header_bytes
+        throw(ProtocolError("HTTP/1 headers exceed configured max_header_bytes", _PROTOCOL_ERROR_HEADERS_TOO_LARGE))
     end
     return true
 end
