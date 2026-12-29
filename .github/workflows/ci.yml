@@ -11,9 +11,9 @@ jobs:
   test:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }} - ${{ github.event_name }}
     runs-on: ${{ matrix.os }}
-    # Allow time for the full test suite and all 16 native trim builds. Cold
-    # runners can reach the last build after 25 minutes.
-    timeout-minutes: 35
+    # Allow time for the full test suite with coverage and all 16 live native
+    # trim builds. Cold Linux runners can exceed 35 minutes on the last builds.
+    timeout-minutes: 45
     # Prerelease Julia is informational; don't let it block merges.
     continue-on-error: ${{ matrix.version == 'pre' }}
     # Per job, not per workflow, so a newer push cancels superseded tests but never a docs deploy.

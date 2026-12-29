@@ -4332,3 +4332,31 @@ end
         cleanup()
     end
 end
+
+@testset "HTTP/2 client reads a complete body when it can no longer write" begin
+    cert, key = joinpath(@__DIR__, "resources", "unittests.crt"), joinpath(@__DIR__, "resources", "unittests.key")
+    for secure in (false, true)
+        listener = secure ? TL.listen("tcp", "127.0.0.1:0", TL.Config(cert_file = cert, key_file = key, alpn_protocols = ["h2"])) :
+                            NC.listen(NC.loopback_addr(0))
+        server = HT.serve!(_ -> HT.Response(200, "done"), listener)
+        try
+            conn = HT.connect_h2!("127.0.0.1:$(HT.port(server))"; secure, tls_config = TL.Config(verify_peer = false, alpn_protocols = ["h2"]))
+            response = HT.h2_roundtrip!(conn, HT.Request("GET", "/"; host = "localhost"))
+            body = response.body::HT.H2Body
+            # Once all of the body is here, returning its flow-control credit may fail.
+            lock(body.state.lock) do
+                while !body.state.stream_done
+                    wait(body.state.condition)
+                end
+            end
+            closewrite(secure ? conn.tls : conn.tcp)
+            buf = Vector{UInt8}(undef, 16)
+            @test HT.body_read!(body, buf) == 4
+            @test String(buf[1:4]) == "done"
+            @test HT.body_read!(body, buf) == 0
+            close(conn)
+        finally
+            HT.forceclose(server)
+        end
+    end
+end

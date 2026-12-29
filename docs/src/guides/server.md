@@ -118,56 +118,46 @@ writing more than `Content-Length` bytes throws. `HTTP.streamhandler` streams
 a response body this way when it is not already in memory, such as a
 `fileserver` file.
 
-## Interactive Thread Pool
+## Thread Pool and Concurrency
+
+HTTP.jl uses Reseau's event loops on Linux, macOS and FreeBSD. Windows uses
+one task per connection. A handler may wait for a database, file I/O, or
+another service without stalling other connections. Each handler call runs
+with isolated task-local storage, including pipelined requests.
+
+The deprecated `event_loop` keyword has no effect. Remove it from calls to
+`serve!` or `serve`. To keep using the default thread pool after removing
+`event_loop=true`, pass `threadpool=:default`.
 
 By default HTTP.jl runs its server tasks, including your handlers, on Julia's
 `:interactive` thread pool. That keeps the server answering requests, health
 checks included, while compute-heavy tasks keep the `:default` pool busy.
 
-Start a production server with at least one interactive thread. This command
-starts four default threads and one interactive thread:
+Start a production server with interactive threads, or pass
+`threadpool = :default` to use all default threads when the process is a
+dedicated web server:
 
 ```sh
-julia --threads=4,1 --project=. server.jl
+julia --threads=1,4 --project=. server.jl
 ```
 
-`JULIA_NUM_THREADS=4,1` does the same. Without an interactive thread, Julia runs
-these tasks on the default pool, where tasks that never yield can stall the
-server.
+`JULIA_NUM_THREADS=1,4` does the same. Without an interactive thread, Julia runs
+these tasks on the default pool automatically.
 
-Do not run long computations directly in a handler: they hold an interactive
-thread. Run them on the default pool and wait for the result:
+Do not run long non-yielding computations directly in a handler on a single
+thread: they hold that thread busy. Run them on the default pool and wait for
+the result:
 
 ```julia
 result = fetch(Threads.@spawn :default expensive_work())
 ```
-
-## Experimental HTTP/1 event loop
-
-On Linux x86-64 and ARM64, `HTTP.serve!` and `HTTP.serve` can use an event
-loop for small HTTP/1 requests over plain TCP. It is off by default.
-
-```julia
-server = HTTP.serve!(req -> HTTP.Response(200, "ok"), 8080; event_loop=true)
-```
-
-Each loop runs on Julia's `:default` pool and handles many connections. A
-handler gets fresh task-local storage on every call. If it waits, another
-task can take over polling. For handlers that compute without yielding,
-leave at least one other default thread free to run the server.
-
-The regular server takes over split or pipelined requests, HTTP/2 connections
-and streamed responses. A handoff keeps the bytes already read and the handler
-runs only once. Use `HTTP.listen!` for stream handlers. Passing
-`event_loop=true` with a TLS listener or on an unsupported platform throws
-`ArgumentError` at startup.
 
 ## Server Lifecycle
 
 Keep the `Server` that `serve!` or `listen!` returns:
 
 - `HTTP.port(server)` returns the bound port, which is useful with port `0`.
-- `wait(server)` blocks until the server stops accepting connections.
+- `wait(server)` blocks until the listener closes and connection draining finishes.
 - `close(server)` stops accepting connections and waits for the requests in
   progress to finish. Use `close(server; timeout=5)` for a five-second grace
   period. The server closes any remaining connections when the period ends.

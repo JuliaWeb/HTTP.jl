@@ -98,12 +98,12 @@ function trim_expect(response::String, status::String, body::String)::Nothing
     return nothing
 end
 
-function run_http_trim_router_server(event_loop::Bool)::Nothing
+function run_http_trim_router_server()::Nothing
     server = nothing
     try
         router = trim_build_router()
         server = HT.serve!(req -> router(req)::TrimRouteResponse, "127.0.0.1", 0;
-            listenany = true, event_loop = event_loop)
+            listenany = true)
         port = HT.port(server)
         trim_expect(trim_router_exchange(port, "GET", "/v1/live"), "200 OK", "hello")
         startswith(trim_router_exchange(port, "GET", "/crash"), "HTTP/1.1 500 ") || error("expected 500 from a failing handler")
@@ -127,8 +127,7 @@ end
 function @main(args::Vector{String})::Cint
     _ = args
     try
-        run_http_trim_router_server(false)
-        HT._EVENT_LOOP_SUPPORTED && run_http_trim_router_server(true)
+        run_http_trim_router_server()
     finally
         trim_shutdown_runtime()
     end

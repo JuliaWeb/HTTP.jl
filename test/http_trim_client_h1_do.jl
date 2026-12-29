@@ -69,15 +69,7 @@ function run_http_trim_client_h1_do()::Nothing
     finally
         HTTP.@try_ignore client === nothing || close(client::HT.Client)
         _HTTP_TRIM_H1_DO_LISTENER[] = nothing
-        HTTP.@try_ignore listener === nothing || close(listener::Reseau.TCP.Listener)
-        if server_task !== nothing
-            HTTP.@try_ignore begin
-                wait(server_task)
-            end
-        end
-        yield()
-        GC.gc()
-        HTTP.@try_ignore Reseau.IOPoll.shutdown!()
+        trim_finish_server(listener, server_task)
     end
     return nothing
 end
@@ -88,4 +80,5 @@ function @main(args::Vector{String})::Cint
     return 0
 end
 
+Base.Experimental.entrypoint(_http_trim_h1_do_server_entry, ())
 Base.Experimental.entrypoint(main, (Vector{String},))
