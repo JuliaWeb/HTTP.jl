@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `HTTP.WebSockets.upgrade` accepts `read_buffer_bytes`, the size of a
+  connection's read buffer (16 KiB by default), as `HTTP.WebSockets.listen!`
+  does. A smaller buffer saves memory on servers with many idle connections.
+  ([#1608])
+
 ## [v2.19.0] - 2026-12-27
 
 ### Added
@@ -2036,6 +2042,7 @@ See changes for 0.9.15: this release is equivalent to 0.9.15 with [#752] reverte
 [#1603]: https://github.com/JuliaWeb/HTTP.jl/issues/1603
 [#1604]: https://github.com/JuliaWeb/HTTP.jl/issues/1604
 [#1596]: https://github.com/JuliaWeb/HTTP.jl/issues/1596
+[#1608]: https://github.com/JuliaWeb/HTTP.jl/issues/1608
 [#1598]: https://github.com/JuliaWeb/HTTP.jl/issues/1598
 [#1516]: https://github.com/JuliaWeb/HTTP.jl/issues/1516
 [#1599]: https://github.com/JuliaWeb/HTTP.jl/issues/1599

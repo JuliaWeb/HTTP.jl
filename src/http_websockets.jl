@@ -1654,7 +1654,8 @@ end
 
 """
     upgrade(f, stream::HTTP.Stream; subprotocols=String[], check_origin=nothing,
-            maxframesize=16 MiB, maxfragmentation=1024, compress=false)
+            maxframesize=16 MiB, maxfragmentation=1024,
+            read_buffer_bytes=16 KiB, compress=false)
 
 Answer a WebSocket handshake on an HTTP/1.1 server `stream` and call
 `f(ws::WebSocket)`. Use it in an `HTTP.listen!` handler to serve WebSockets and
@@ -1688,8 +1689,10 @@ function upgrade(
     check_origin::Union{Nothing,Function}=nothing,
     maxframesize::Integer=DEFAULT_MAX_FRAME_SIZE,
     maxfragmentation::Integer=DEFAULT_MAX_FRAG,
+    read_buffer_bytes::Integer=DEFAULT_READ_BUFFER_BYTES,
     compress::Bool=false,
 )
+    read_buffer_bytes > 0 || throw(ArgumentError("read_buffer_bytes must be > 0"))
     stream.tracked === nothing &&
         throw(WebSocketError(CloseFrameBody(1011, "stream cannot be upgraded: not an HTTP/1.1 server stream")))
     (stream.message.proto_major != UInt8(1) || stream.h2_conn !== nothing) &&
@@ -1753,7 +1756,7 @@ function upgrade(
     if !isempty(buffered)
         _process_incoming_data!(ws, buffered)
     end
-    _start_read_task!(ws)
+    _start_read_task!(ws, Int(read_buffer_bytes))
     try
         f(ws)
     catch err
@@ -2004,6 +2007,10 @@ address.
   a message must also fit within `maxframesize` bytes (status 1009). Complete
   messages waiting for `receive` share a separate limit of four times
   `maxframesize` bytes (status 1008).
+- `read_buffer_bytes = 16 KiB`: the size of the buffer each connection reads
+  into for as long as it is open. A smaller one saves memory on a server with
+  many mostly idle connections, but larger messages then take more reads. It
+  does not limit the size of messages.
 - `read_header_timeout`, `read_timeout`, `idle_timeout`: timeouts in seconds,
   all off by default, as for `HTTP.serve!`; each also has a nanosecond form
   ending in `_ns`. `read_header_timeout` limits the handshake, from accepting

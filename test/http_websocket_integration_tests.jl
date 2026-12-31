@@ -208,6 +208,36 @@ end
     end
 end
 
+@testset "HTTP.WebSockets.upgrade read_buffer_bytes" begin
+    server = HT.listen!("127.0.0.1", 0; listenany = true) do stream
+        if stream.message.target == "/invalid"
+            # Checked before the handshake is answered, so the stream is still usable.
+            @test_throws ArgumentError W.upgrade(ws -> nothing, stream; read_buffer_bytes = 0)
+            HT.setstatus(stream, 400)
+            HT.startwrite(stream)
+            return nothing
+        end
+        W.upgrade(stream; read_buffer_bytes = 16) do ws
+            for msg in ws
+                W.send(ws, msg)
+            end
+        end
+    end
+    try
+        address = "127.0.0.1:$(HT.port(server))"
+        # Frame headers and payloads span many reads.
+        W.open("ws://$address/") do ws
+            for msg in ("", "a", "é"^20, "x"^100_000, rand(UInt8, 70_000))
+                W.send(ws, msg)
+                @test W.receive(ws) == msg
+            end
+        end
+        @test HT.get("http://$address/invalid"; status_exception = false).status == 400
+    finally
+        HT.forceclose(server)
+    end
+end
+
 @testset "HTTP.WebSockets.upgrade rejects non-upgradeable streams" begin
     # A client-style stream has no tracked server connection and cannot be upgraded.
     bad = HT.Request("GET", "/"; headers = ["Host" => "127.0.0.1"])
